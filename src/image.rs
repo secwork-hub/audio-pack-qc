@@ -91,7 +91,7 @@ fn parse_jpeg(data: &[u8]) -> Result<ImageReport, String> {
             return Err("Truncated JPEG segment payload".into());
         }
 
-        if matches!(marker, 0xC0 | 0xC1 | 0xC2) {
+        if matches!(marker, 0xC0..=0xC2) {
             if seg_len < 7 {
                 return Err("Truncated JPEG SOF header".into());
             }

@@ -292,7 +292,7 @@ pub fn analyze_wav_bytes(data: &[u8]) -> Result<WavReport, String> {
     for frame in 0..num_frames {
         let frame_base = frame * frame_size;
         let mut frame_max_abs = 0.0_f64;
-        for c in 0..ch {
+        for (c, chan_buf) in planar.iter_mut().enumerate() {
             let off = frame_base + c * bytes_per_sample;
             let s = match sample_kind {
                 SampleKind::Pcm16 => {
@@ -333,7 +333,7 @@ pub fn analyze_wav_bytes(data: &[u8]) -> Result<WavReport, String> {
             }
             sum_sq += s * s;
             sum_all += s;
-            planar[c].push(s);
+            chan_buf.push(s);
         }
 
         if frame_max_abs >= SILENCE_THRESHOLD_LIN {
