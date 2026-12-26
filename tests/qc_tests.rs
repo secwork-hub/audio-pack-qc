@@ -436,3 +436,250 @@ fn cli_exit_codes_and_output_formats() {
     let _ = fs::remove_file(bad_jpg);
     let _ = fs::remove_file(low_sr_wav);
 }
+
+use audio_pack_qc::batch::analyze_directory;
+use audio_pack_qc::{format_batch_json, format_batch_markdown, format_batch_text, format_markdown};
+
+fn temp_dir(name: &str) -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("apq_v020_{name}_{ts}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_ok_wav(path: &std::path::Path) {
+    let sr = 48_000;
+    let s = sine_stereo(sr, sr as usize, 1000.0, 0.25, 1.0);
+    fs::write(path, build_wav(1, sr, 2, 16, &encode_pcm16(&s))).unwrap();
+}
+
+fn write_low_sr_wav(path: &std::path::Path) {
+    let sr = 22_050;
+    let s = sine_stereo(sr, sr as usize, 1000.0, 0.25, 1.0);
+    fs::write(path, build_wav(1, sr, 2, 16, &encode_pcm16(&s))).unwrap();
+}
+
+#[test]
+fn batch_single_pair_in_root() {
+    let dir = temp_dir("single_pair");
+    write_ok_wav(&dir.join("track.wav"));
+    fs::write(dir.join("cover.jpg"), make_jpeg(0xC0, 1280, 720)).unwrap();
+
+    let report = analyze_directory(&dir, Preset::PromoReel, false).unwrap();
+    assert_eq!(report.summary.total, 1);
+    assert_eq!(report.summary.passed, 1);
+    assert_eq!(report.overall, CheckStatus::Pass);
+    assert_eq!(report.items[0].audio.as_deref(), Some("track.wav"));
+    assert_eq!(report.items[0].cover.as_deref(), Some("cover.jpg"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn batch_multiple_wavs_with_single_cover() {
+    let dir = temp_dir("multi_wav_one_cover");
+    write_ok_wav(&dir.join("b.wav"));
+    write_ok_wav(&dir.join("a.wav"));
+    fs::write(dir.join("cover.jpg"), make_jpeg(0xC0, 1280, 720)).unwrap();
+
+    let report = analyze_directory(&dir, Preset::PromoReel, false).unwrap();
+    assert_eq!(report.summary.total, 2);
+    assert_eq!(report.items[0].audio.as_deref(), Some("a.wav"));
+    assert_eq!(report.items[1].audio.as_deref(), Some("b.wav"));
+    assert_eq!(report.items[0].cover.as_deref(), Some("cover.jpg"));
+    assert_eq!(report.items[1].cover.as_deref(), Some("cover.jpg"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn batch_multiple_wavs_without_single_cover() {
+    let dir = temp_dir("multi_wav_multi_cover");
+    write_ok_wav(&dir.join("one.wav"));
+    write_ok_wav(&dir.join("two.wav"));
+    fs::write(dir.join("c1.jpg"), make_jpeg(0xC0, 1280, 720)).unwrap();
+    fs::write(dir.join("c2.jpg"), make_jpeg(0xC0, 1280, 720)).unwrap();
+
+    let report = analyze_directory(&dir, Preset::PromoReel, false).unwrap();
+    assert_eq!(report.summary.total, 2);
+    assert!(report.items[0].cover.is_none());
+    assert!(report.items[1].cover.is_none());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn batch_cover_only_dir() {
+    let dir = temp_dir("cover_only");
+    fs::write(dir.join("cover.jpg"), make_jpeg(0xC0, 1280, 720)).unwrap();
+
+    let report = analyze_directory(&dir, Preset::PromoReel, false).unwrap();
+    assert_eq!(report.summary.total, 1);
+    assert!(report.items[0].audio.is_none());
+    assert_eq!(report.items[0].cover.as_deref(), Some("cover.jpg"));
+    assert_eq!(report.overall, CheckStatus::Pass);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn batch_recursive_vs_default_depth() {
+    let root = temp_dir("depth");
+    let sub1 = root.join("pack1");
+    let sub2 = sub1.join("nested");
+    fs::create_dir_all(&sub2).unwrap();
+    write_ok_wav(&sub1.join("level1.wav"));
+    write_ok_wav(&sub2.join("level2.wav"));
+
+    let shallow = analyze_directory(&root, Preset::PromoReel, false).unwrap();
+    assert_eq!(shallow.summary.total, 1);
+    assert_eq!(shallow.items[0].id, "pack1/level1.wav");
+
+    let deep = analyze_directory(&root, Preset::PromoReel, true).unwrap();
+    assert_eq!(deep.summary.total, 2);
+    assert_eq!(deep.items[0].id, "pack1/level1.wav");
+    assert_eq!(deep.items[1].id, "pack1/nested/level2.wav");
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn batch_empty_dir_returns_error_and_exit_2() {
+    let dir = temp_dir("empty");
+    fs::write(dir.join("notes.txt"), "not an asset").unwrap();
+
+    let err = analyze_directory(&dir, Preset::PromoReel, false).unwrap_err();
+    assert!(err.contains("No audio"));
+
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let out = Command::new(bin)
+        .args(["--dir", dir.to_str().unwrap(), "--preset", "promo-reel"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn batch_strict_mode_warn_fails_exit_1() {
+    let dir = temp_dir("strict_warn");
+    write_low_sr_wav(&dir.join("low.wav"));
+
+    let report = analyze_directory(&dir, Preset::Telegram, false).unwrap();
+    assert_eq!(report.overall, CheckStatus::Warn);
+    assert_eq!(report.summary.warned, 1);
+    assert_eq!(report.exit_code(false), 0);
+    assert_eq!(report.exit_code(true), 1);
+
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let out_ok = Command::new(bin)
+        .args(["--dir", dir.to_str().unwrap(), "--preset", "telegram"])
+        .output()
+        .unwrap();
+    assert_eq!(out_ok.status.code(), Some(0));
+
+    let out_strict = Command::new(bin)
+        .args([
+            "--dir",
+            dir.to_str().unwrap(),
+            "--preset",
+            "telegram",
+            "--strict",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_strict.status.code(), Some(1));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn markdown_format_single_and_batch() {
+    let dir = temp_dir("md_fmt");
+    write_ok_wav(&dir.join("track.wav"));
+    fs::write(dir.join("cover.jpg"), make_jpeg(0xC0, 1280, 720)).unwrap();
+
+    let wav_r = analyze_wav_bytes(&fs::read(dir.join("track.wav")).unwrap()).unwrap();
+    let img_r = analyze_image_bytes(&fs::read(dir.join("cover.jpg")).unwrap()).unwrap();
+    let single = evaluate_qc(Preset::PromoReel, Some(wav_r), Some(img_r));
+    let md_single = format_markdown(&single, false);
+    assert!(md_single.contains("**audio-pack-qc**"));
+    assert!(md_single.contains("| Area | Check | Status | Reason |"));
+    assert!(md_single.contains("| Metric | Value |"));
+
+    let batch = analyze_directory(&dir, Preset::PromoReel, false).unwrap();
+    let md_batch = format_batch_markdown(&batch, false);
+    assert!(md_batch.contains("**audio-pack-qc batch**"));
+    assert!(md_batch.contains("| Item | Audio | Cover | Status | Notes |"));
+    assert!(md_batch.contains("track.wav"));
+
+    let txt_batch = format_batch_text(&batch, false);
+    assert!(txt_batch.contains("audio-pack-qc batch"));
+
+    let json_batch = format_batch_json(&batch, false);
+    assert!(json_batch.contains("\"summary\":"));
+    assert!(json_batch.contains("\"total\": 1"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_batch_json_text_markdown_and_bad_flag_combos() {
+    let dir = temp_dir("cli_batch");
+    write_ok_wav(&dir.join("track.wav"));
+    fs::write(dir.join("cover.jpg"), make_jpeg(0xC0, 1280, 720)).unwrap();
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+
+    for fmt in ["json", "text", "markdown"] {
+        let out = Command::new(bin)
+            .args([
+                "--dir",
+                dir.to_str().unwrap(),
+                "--preset",
+                "promo-reel",
+                "--format",
+                fmt,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.trim().is_empty());
+    }
+
+    let out_single_md = Command::new(bin)
+        .args([
+            "--audio",
+            dir.join("track.wav").to_str().unwrap(),
+            "--cover",
+            dir.join("cover.jpg").to_str().unwrap(),
+            "--preset",
+            "promo-reel",
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_single_md.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out_single_md.stdout).contains("### Audio Metrics"));
+
+    let out_conflict = Command::new(bin)
+        .args([
+            "--dir",
+            dir.to_str().unwrap(),
+            "--audio",
+            dir.join("track.wav").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_conflict.status.code(), Some(2));
+
+    let out_rec_alone = Command::new(bin).args(["--recursive"]).output().unwrap();
+    assert_eq!(out_rec_alone.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(dir);
+}
