@@ -831,3 +831,330 @@ fn cli_version_config_overrides_and_summary_only() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+fn make_synthetic_report(
+    preset: Preset,
+    overall: CheckStatus,
+    checks: Vec<audio_pack_qc::qc::CheckResult>,
+) -> audio_pack_qc::qc::QcReport {
+    audio_pack_qc::qc::QcReport {
+        preset,
+        overall,
+        audio: None,
+        cover: None,
+        checks,
+    }
+}
+
+#[test]
+fn test_format_github_single_with_file_hint() {
+    use audio_pack_qc::format_github;
+    use audio_pack_qc::qc::CheckResult;
+
+    let report = make_synthetic_report(
+        Preset::Streaming,
+        CheckStatus::Fail,
+        vec![
+            CheckResult {
+                area: "audio",
+                id: "sample_rate",
+                status: CheckStatus::Pass,
+                reason: "48000 Hz ok".to_string(),
+            },
+            CheckResult {
+                area: "audio",
+                id: "loudness",
+                status: CheckStatus::Warn,
+                reason: "Integrated -16.5 LUFS slightly quiet".to_string(),
+            },
+            CheckResult {
+                area: "cover",
+                id: "cover_resolution",
+                status: CheckStatus::Fail,
+                reason: "800x800 below 1400x1400".to_string(),
+            },
+        ],
+    );
+
+    let out = format_github(&report, false, Some("packs/track.wav"));
+    assert!(out.contains("::warning file=packs/track.wav,title=audio-pack-qc:loudness::Integrated -16.5 LUFS slightly quiet"));
+    assert!(out.contains("::error file=packs/track.wav,title=audio-pack-qc:cover_resolution::800x800 below 1400x1400"));
+    assert!(!out.contains("sample_rate"));
+    assert!(out.lines().last().unwrap().starts_with("::notice title=audio-pack-qc::"));
+    assert!(out.contains("preset=streaming overall=FAIL pass=1 warn=1 fail=1 strict=false exit=1"));
+}
+
+#[test]
+fn test_format_github_strict_warn_to_error_and_no_file_hint() {
+    use audio_pack_qc::format_github;
+    use audio_pack_qc::qc::CheckResult;
+
+    let report = make_synthetic_report(
+        Preset::PromoReel,
+        CheckStatus::Warn,
+        vec![CheckResult {
+            area: "audio",
+            id: "dc_offset",
+            status: CheckStatus::Warn,
+            reason: "Minor DC offset".to_string(),
+        }],
+    );
+
+    let out = format_github(&report, true, None);
+    assert!(out.contains("::error title=audio-pack-qc:dc_offset::Minor DC offset"));
+    assert!(!out.contains("file="));
+    assert!(out.contains("strict=true exit=1"));
+}
+
+#[test]
+fn test_format_github_escaping() {
+    use audio_pack_qc::format_github;
+    use audio_pack_qc::qc::CheckResult;
+
+    let report = make_synthetic_report(
+        Preset::Telegram,
+        CheckStatus::Fail,
+        vec![CheckResult {
+            area: "audio",
+            id: "weird_check",
+            status: CheckStatus::Fail,
+            reason: "100% bad\r\nline2, still:bad".to_string(),
+        }],
+    );
+
+    let out = format_github(&report, false, Some("dir/a,b:c%1\n.wav"));
+    assert!(out.contains("file=dir/a%2Cb%3Ac%251%0A.wav,"));
+    assert!(out.contains("::100%25 bad%0D%0Aline2, still:bad"));
+}
+
+#[test]
+fn test_format_batch_github_routes_area_file_hints() {
+    use audio_pack_qc::batch::{BatchItem, BatchReport, BatchSummary};
+    use audio_pack_qc::format_batch_github;
+    use audio_pack_qc::qc::CheckResult;
+
+    let batch = BatchReport {
+        root: "./packs".to_string(),
+        preset: Preset::Streaming,
+        overall: CheckStatus::Fail,
+        summary: BatchSummary {
+            total: 2,
+            passed: 0,
+            warned: 1,
+            failed: 1,
+        },
+        items: vec![
+            BatchItem {
+                id: "pack-a".to_string(),
+                dir: "pack-a".to_string(),
+                audio: Some("pack-a/master.wav".to_string()),
+                cover: Some("pack-a/cover.png".to_string()),
+                report: make_synthetic_report(
+                    Preset::Streaming,
+                    CheckStatus::Fail,
+                    vec![
+                        CheckResult {
+                            area: "audio",
+                            id: "true_peak",
+                            status: CheckStatus::Fail,
+                            reason: "Too hot".to_string(),
+                        },
+                        CheckResult {
+                            area: "cover",
+                            id: "cover_format",
+                            status: CheckStatus::Warn,
+                            reason: "Large PNG".to_string(),
+                        },
+                    ],
+                ),
+            },
+            BatchItem {
+                id: "fallback-pack".to_string(),
+                dir: "fallback-pack".to_string(),
+                audio: None,
+                cover: None,
+                report: make_synthetic_report(
+                    Preset::Streaming,
+                    CheckStatus::Warn,
+                    vec![CheckResult {
+                        area: "audio",
+                        id: "silence",
+                        status: CheckStatus::Warn,
+                        reason: "Long head silence".to_string(),
+                    }],
+                ),
+            },
+        ],
+    };
+
+    let out = format_batch_github(&batch, false);
+    assert!(out.contains("::error file=pack-a/master.wav,title=audio-pack-qc:true_peak::Too hot"));
+    assert!(out.contains("::warning file=pack-a/cover.png,title=audio-pack-qc:cover_format::Large PNG"));
+    assert!(out.contains("::warning file=fallback-pack,title=audio-pack-qc:silence::Long head silence"));
+    assert!(out.lines().last().unwrap().starts_with("::notice title=audio-pack-qc::batch "));
+    assert!(out.contains("total=2 pass=0 warn=1 fail=1"));
+}
+
+#[test]
+fn test_format_html_single_with_audio_and_cover_no_script() {
+    use audio_pack_qc::format_html;
+
+    let sr = 48_000u32;
+    let samples = sine_mono(sr, sr as usize, 1000.0, 0.25);
+    let wav = build_wav(1, sr, 1, 16, &encode_pcm16(&samples));
+    let audio_report = analyze_wav_bytes(&wav).unwrap();
+
+    let png = make_png(1400, 1400);
+    let cover_report = analyze_image_bytes(&png).unwrap();
+
+    let qc = evaluate_qc(Preset::Streaming, Some(audio_report), Some(cover_report));
+    let html = format_html(&qc, false);
+
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("<style>"));
+    assert!(!html.to_ascii_lowercase().contains("<script"));
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
+    assert!(html.contains("Integrated LUFS"));
+    assert!(html.contains("True Peak"));
+    assert!(html.contains("Duration"));
+    assert!(html.contains("Sample Rate"));
+    assert!(html.contains("Stereo Corr"));
+    assert!(html.contains("1400x1400"));
+    assert!(html.contains("<th>Area</th><th>Check</th><th>Status</th><th>Details</th>"));
+}
+
+#[test]
+fn test_format_html_escapes_special_chars() {
+    use audio_pack_qc::format_html;
+    use audio_pack_qc::qc::CheckResult;
+
+    let report = make_synthetic_report(
+        Preset::Streaming,
+        CheckStatus::Fail,
+        vec![CheckResult {
+            area: "audio",
+            id: "xss_check",
+            status: CheckStatus::Fail,
+            reason: "<script>alert(\"x\")</script> & 'quote'".to_string(),
+        }],
+    );
+
+    let html = format_html(&report, false);
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quote&#39;"));
+}
+
+#[test]
+fn test_format_batch_html_contains_banner_and_details() {
+    use audio_pack_qc::batch::{BatchItem, BatchReport, BatchSummary};
+    use audio_pack_qc::format_batch_html;
+    use audio_pack_qc::qc::CheckResult;
+
+    let batch = BatchReport {
+        root: "./rel".to_string(),
+        preset: Preset::PromoReel,
+        overall: CheckStatus::Warn,
+        summary: BatchSummary {
+            total: 1,
+            passed: 0,
+            warned: 1,
+            failed: 0,
+        },
+        items: vec![BatchItem {
+            id: "reel-1".to_string(),
+            dir: ".".to_string(),
+            audio: Some("reel-1.wav".to_string()),
+            cover: None,
+            report: make_synthetic_report(
+                Preset::PromoReel,
+                CheckStatus::Warn,
+                vec![CheckResult {
+                    area: "audio",
+                    id: "head_silence",
+                    status: CheckStatus::Warn,
+                    reason: "Head silence 250ms".to_string(),
+                }],
+            ),
+        }],
+    };
+
+    let html = format_batch_html(&batch, false);
+    assert!(html.contains("audio-pack-qc batch"));
+    assert!(html.contains("Pack Summary"));
+    assert!(html.contains("Pack Details"));
+    assert!(html.contains("reel-1"));
+    assert!(html.contains("Head silence 250ms"));
+    assert!(!html.to_ascii_lowercase().contains("<script"));
+}
+
+#[test]
+fn test_cli_github_html_and_version_v040() {
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert_eq!(ver.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        "audio-pack-qc 0.4.0"
+    );
+
+    let dir = temp_dir("v040_cli");
+    let cover_path = dir.join("cover.png");
+    fs::write(&cover_path, make_png(1400, 1400)).unwrap();
+
+    let gh_single = Command::new(bin)
+        .args([
+            "--cover",
+            cover_path.to_str().unwrap(),
+            "--preset",
+            "streaming",
+            "--format",
+            "github",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gh_single.status.code(), Some(0));
+    let gh_out = String::from_utf8_lossy(&gh_single.stdout);
+    assert!(gh_out.contains("::notice title=audio-pack-qc::"));
+
+    let html_single = Command::new(bin)
+        .args([
+            "--cover",
+            cover_path.to_str().unwrap(),
+            "--preset",
+            "streaming",
+            "--format",
+            "html",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(html_single.status.code(), Some(0));
+    let html_out = String::from_utf8_lossy(&html_single.stdout);
+    assert!(html_out.starts_with("<!DOCTYPE html>"));
+    assert!(!html_out.to_ascii_lowercase().contains("<script"));
+
+    let gh_batch = Command::new(bin)
+        .args(["--dir", dir.to_str().unwrap(), "--format", "github"])
+        .output()
+        .unwrap();
+    assert_eq!(gh_batch.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&gh_batch.stdout).contains("::notice title=audio-pack-qc::batch"));
+
+    let html_batch = Command::new(bin)
+        .args(["--dir", dir.to_str().unwrap(), "--format", "html"])
+        .output()
+        .unwrap();
+    assert_eq!(html_batch.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&html_batch.stdout).contains("Pack Summary"));
+
+    let bad_fmt = Command::new(bin)
+        .args(["--cover", cover_path.to_str().unwrap(), "--format", "xml"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_fmt.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_fmt.stderr).contains("github"));
+    assert!(String::from_utf8_lossy(&bad_fmt.stderr).contains("html"));
+
+    let _ = fs::remove_dir_all(dir);
+}

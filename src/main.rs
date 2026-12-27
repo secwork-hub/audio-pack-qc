@@ -8,8 +8,9 @@ use audio_pack_qc::image::analyze_image_file;
 use audio_pack_qc::qc::{evaluate_qc_with_overrides, parse_overrides_json, Preset, QcOverrides};
 use audio_pack_qc::wav::analyze_wav_file;
 use audio_pack_qc::{
-    format_batch_json, format_batch_markdown_with_options, format_batch_text_with_options,
-    format_json, format_markdown, format_text,
+    format_batch_github, format_batch_html, format_batch_json, format_batch_markdown_with_options,
+    format_batch_text_with_options, format_github, format_html, format_json, format_markdown,
+    format_text,
 };
 
 #[derive(Debug)]
@@ -27,7 +28,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage: audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only]] [--preset streaming|promo-reel|telegram] [--config <json>] [--format json|text|markdown] [--strict] [--version]"
+        "Usage: audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only]] [--preset streaming|promo-reel|telegram] [--config <json>] [--format json|text|markdown|github|html] [--strict] [--version]"
     );
 }
 
@@ -69,8 +70,10 @@ fn parse_args() -> Result<CliArgs, String> {
             "--summary-only" => summary_only = true,
             "--format" => {
                 let val = it.next().ok_or_else(|| "Missing value for --format".to_string())?;
-                if val != "json" && val != "text" && val != "markdown" {
-                    return Err(format!("Unknown format '{val}'; expected 'json', 'text', or 'markdown'"));
+                if !matches!(val.as_str(), "json" | "text" | "markdown" | "github" | "html") {
+                    return Err(format!(
+                        "Unknown format '{val}'; expected 'json', 'text', 'markdown', 'github', or 'html'"
+                    ));
                 }
                 format = val;
             }
@@ -122,6 +125,8 @@ fn run() -> Result<i32, String> {
             "markdown" => {
                 format_batch_markdown_with_options(&batch_report, args.strict, args.summary_only)
             }
+            "github" => format_batch_github(&batch_report, args.strict),
+            "html" => format_batch_html(&batch_report, args.strict),
             _ => format_batch_text_with_options(&batch_report, args.strict, args.summary_only),
         };
         println!("{output}");
@@ -138,9 +143,16 @@ fn run() -> Result<i32, String> {
     };
     let qc_report =
         evaluate_qc_with_overrides(audio_report, cover_report, args.preset, &overrides);
+    let file_hint = args
+        .audio
+        .as_ref()
+        .or(args.cover.as_ref())
+        .map(|p| p.display().to_string());
     let output = match args.format.as_str() {
         "json" => format_json(&qc_report, args.strict),
         "markdown" => format_markdown(&qc_report, args.strict),
+        "github" => format_github(&qc_report, args.strict, file_hint.as_deref()),
+        "html" => format_html(&qc_report, args.strict),
         _ => format_text(&qc_report, args.strict),
     };
     println!("{output}");
