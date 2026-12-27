@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 pub mod batch;
 pub mod image;
 pub mod qc;
@@ -471,5 +473,320 @@ pub fn format_batch_markdown_with_options(
             md_escape(&item.id)
         ));
     }
+    out
+}
+
+fn gh_escape_data(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn gh_escape_prop(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            ',' => out.push_str("%2C"),
+            ':' => out.push_str("%3A"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_gh_annotation(
+    out: &mut String,
+    level: &str,
+    file_hint: Option<&str>,
+    check_id: &str,
+    reason: &str,
+) {
+    let _ = write!(out, "::{level} ");
+    if let Some(path) = file_hint {
+        if !path.is_empty() {
+            let _ = write!(out, "file={},", gh_escape_prop(path));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "title=audio-pack-qc:{}::{}",
+        gh_escape_prop(check_id),
+        gh_escape_data(reason)
+    );
+}
+
+pub fn format_github(report: &QcReport, strict: bool, file_hint: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut pass_count = 0usize;
+    let mut warn_count = 0usize;
+    let mut fail_count = 0usize;
+
+    for c in &report.checks {
+        match c.status {
+            CheckStatus::Pass => pass_count += 1,
+            CheckStatus::Warn => {
+                warn_count += 1;
+                let level = if strict { "error" } else { "warning" };
+                write_gh_annotation(&mut out, level, file_hint, c.id, &c.reason);
+            }
+            CheckStatus::Fail => {
+                fail_count += 1;
+                write_gh_annotation(&mut out, "error", file_hint, c.id, &c.reason);
+            }
+        }
+    }
+
+    let _ = write!(
+        out,
+        "::notice title=audio-pack-qc::preset={} overall={} pass={pass_count} warn={warn_count} fail={fail_count} strict={strict} exit={}",
+        report.preset.as_str(),
+        report.overall.as_str().to_uppercase(),
+        report.exit_code(strict)
+    );
+    out
+}
+
+pub fn format_batch_github(report: &BatchReport, strict: bool) -> String {
+    let mut out = String::new();
+
+    for item in &report.items {
+        for c in &item.report.checks {
+            let level = match c.status {
+                CheckStatus::Pass => continue,
+                CheckStatus::Warn if strict => "error",
+                CheckStatus::Warn => "warning",
+                CheckStatus::Fail => "error",
+            };
+            let file_hint = match c.area {
+                "audio" => item.audio.as_deref().unwrap_or(item.id.as_str()),
+                "cover" => item.cover.as_deref().unwrap_or(item.id.as_str()),
+                _ => item.id.as_str(),
+            };
+            write_gh_annotation(&mut out, level, Some(file_hint), c.id, &c.reason);
+        }
+    }
+
+    let _ = write!(
+        out,
+        "::notice title=audio-pack-qc::batch preset={} overall={} total={} pass={} warn={} fail={} strict={strict} exit={}",
+        report.preset.as_str(),
+        report.overall.as_str().to_uppercase(),
+        report.summary.total,
+        report.summary.passed,
+        report.summary.warned,
+        report.summary.failed,
+        report.exit_code(strict)
+    );
+    out
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+const HTML_STYLE: &str = "\
+:root{--bg:#0d1117;--surface:#161b22;--surface2:#1c232d;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--pass:#3fb950;--pass-bg:rgba(63,185,80,.14);--warn:#d29922;--warn-bg:rgba(210,153,34,.14);--fail:#f85149;--fail-bg:rgba(248,81,73,.14);--accent:#58a6ff;}\
+*{box-sizing:border-box;}\
+body{margin:0;padding:32px 20px 64px;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;line-height:1.5;}\
+.wrap{max-width:980px;margin:0 auto;}\
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:20px;border-bottom:1px solid var(--border);margin-bottom:24px;}\
+h1{margin:0;font-size:1.5rem;font-weight:700;letter-spacing:-.02em;}\
+h2{margin:28px 0 12px;font-size:1.1rem;font-weight:600;color:var(--text);}\
+h3{margin:0 0 10px;font-size:1rem;font-weight:600;}\
+.meta{color:var(--muted);font-size:.875rem;margin-top:4px;}\
+.pill{display:inline-block;padding:4px 12px;border-radius:999px;font-size:.75rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase;}\
+.pill-pass{color:var(--pass);background:var(--pass-bg);border:1px solid rgba(63,185,80,.35);}\
+.pill-warn{color:var(--warn);background:var(--warn-bg);border:1px solid rgba(210,153,34,.35);}\
+.pill-fail{color:var(--fail);background:var(--fail-bg);border:1px solid rgba(248,81,73,.35);}\
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:16px 0 24px;}\
+.card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:14px 16px;}\
+.card .label{color:var(--muted);font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;}\
+.card .val{font-size:1.15rem;font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums;}\
+.card .sub{color:var(--muted);font-size:.78rem;margin-top:2px;}\
+table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden;font-size:.9rem;}\
+th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top;}\
+th{background:var(--surface2);color:var(--muted);font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;font-weight:600;}\
+tr:last-child td{border-bottom:none;}\
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:.85em;color:var(--accent);}\
+.pack{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:18px 20px;margin:18px 0;}\
+.pack-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;}\
+footer{margin-top:36px;padding-top:16px;border-top:1px solid var(--border);color:var(--muted);font-size:.8rem;}\
+";
+
+fn status_pill_class(status: CheckStatus) -> &'static str {
+    match status {
+        CheckStatus::Pass => "pill-pass",
+        CheckStatus::Warn => "pill-warn",
+        CheckStatus::Fail => "pill-fail",
+    }
+}
+
+fn write_html_head(out: &mut String, title: &str) {
+    let _ = write!(
+        out,
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{HTML_STYLE}</style></head><body><main class=\"wrap\">",
+        html_escape(title)
+    );
+}
+
+fn write_html_metric_card(out: &mut String, label: &str, value: &str, sub: Option<&str>) {
+    let _ = write!(
+        out,
+        "<div class=\"card\"><div class=\"label\">{}</div><div class=\"val\">{}</div>",
+        html_escape(label),
+        html_escape(value)
+    );
+    if let Some(s) = sub {
+        let _ = write!(out, "<div class=\"sub\">{}</div>", html_escape(s));
+    }
+    out.push_str("</div>");
+}
+
+fn fmt_bytes_human(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.2} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn write_html_report_body(out: &mut String, report: &QcReport) {
+    if let Some(ref w) = report.audio {
+        out.push_str("<h2>Audio Metrics</h2><div class=\"cards\">");
+        let lufs = fmt_opt_f64_display(w.integrated_lufs, 2, "n/a");
+        let tp = fmt_opt_f64_display(w.true_peak_dbtp, 2, "-inf");
+        let dur = format!("{:.2} s", w.duration_sec);
+        let sr = format!("{} Hz", w.sample_rate);
+        let sr_sub = format!("{} / {}ch / {}-bit", w.audio_format, w.channels, w.bits_per_sample);
+        let corr = fmt_opt_f64_display(w.stereo_correlation, 3, "n/a");
+        write_html_metric_card(out, "Integrated LUFS", &lufs, Some("BS.1770-4"));
+        write_html_metric_card(out, "True Peak", &format!("{tp} dBTP"), None);
+        write_html_metric_card(out, "Duration", &dur, None);
+        write_html_metric_card(out, "Sample Rate", &sr, Some(&sr_sub));
+        write_html_metric_card(out, "Stereo Corr", &corr, None);
+        out.push_str("</div>");
+    }
+
+    if let Some(ref img) = report.cover {
+        out.push_str("<h2>Cover Metrics</h2><div class=\"cards\">");
+        let dims = format!("{}x{}", img.width, img.height);
+        let ar = format!("AR {:.3}", img.aspect_ratio);
+        let size = fmt_bytes_human(img.size_bytes);
+        write_html_metric_card(out, "Format", &img.format, None);
+        write_html_metric_card(out, "Dimensions", &dims, Some(&ar));
+        write_html_metric_card(out, "File Size", &size, Some(&format!("{} bytes", img.size_bytes)));
+        out.push_str("</div>");
+    }
+
+    out.push_str("<h2>Checks</h2><table><thead><tr><th>Area</th><th>Check</th><th>Status</th><th>Details</th></tr></thead><tbody>");
+    for c in &report.checks {
+        let status_label = c.status.as_str().to_uppercase();
+        let pill = status_pill_class(c.status);
+        let _ = write!(
+            out,
+            "<tr><td>{}</td><td><code>{}</code></td><td><span class=\"pill {pill}\">{status_label}</span></td><td>{}</td></tr>",
+            html_escape(c.area),
+            html_escape(c.id),
+            html_escape(&c.reason)
+        );
+    }
+    out.push_str("</tbody></table>");
+}
+
+pub fn format_html(report: &QcReport, strict: bool) -> String {
+    let mut out = String::new();
+    let title = format!("audio-pack-qc report ({})", report.preset.as_str());
+    write_html_head(&mut out, &title);
+
+    let overall_label = report.overall.as_str().to_uppercase();
+    let pill = status_pill_class(report.overall);
+    let _ = write!(
+        out,
+        "<header><div><h1>audio-pack-qc</h1><div class=\"meta\">preset: <code>{}</code> &middot; strict: <code>{strict}</code> &middot; exit: <code>{}</code></div></div><span class=\"pill {pill}\">{overall_label}</span></header>",
+        html_escape(report.preset.as_str()),
+        report.exit_code(strict)
+    );
+
+    write_html_report_body(&mut out, report);
+    out.push_str("<footer>Generated offline by audio-pack-qc (zero external dependencies, no scripts).</footer></main></body></html>");
+    out
+}
+
+pub fn format_batch_html(report: &BatchReport, strict: bool) -> String {
+    let mut out = String::new();
+    let title = format!("audio-pack-qc batch report ({})", report.preset.as_str());
+    write_html_head(&mut out, &title);
+
+    let overall_label = report.overall.as_str().to_uppercase();
+    let pill = status_pill_class(report.overall);
+    let _ = write!(
+        out,
+        "<header><div><h1>audio-pack-qc batch</h1><div class=\"meta\">root: <code>{}</code> &middot; preset: <code>{}</code> &middot; strict: <code>{strict}</code> &middot; exit: <code>{}</code></div></div><span class=\"pill {pill}\">{overall_label}</span></header>",
+        html_escape(&report.root),
+        html_escape(report.preset.as_str()),
+        report.exit_code(strict)
+    );
+
+    out.push_str("<div class=\"cards\">");
+    write_html_metric_card(&mut out, "Total", &report.summary.total.to_string(), None);
+    write_html_metric_card(&mut out, "Passed", &report.summary.passed.to_string(), None);
+    write_html_metric_card(&mut out, "Warned", &report.summary.warned.to_string(), None);
+    write_html_metric_card(&mut out, "Failed", &report.summary.failed.to_string(), None);
+    out.push_str("</div>");
+
+    out.push_str("<h2>Pack Summary</h2><table><thead><tr><th>Pack</th><th>Audio</th><th>Cover</th><th>Status</th><th>Checks</th></tr></thead><tbody>");
+    for item in &report.items {
+        let audio_s = item.audio.as_deref().unwrap_or("—");
+        let cover_s = item.cover.as_deref().unwrap_or("—");
+        let status_label = item.report.overall.as_str().to_uppercase();
+        let item_pill = status_pill_class(item.report.overall);
+        let check_count = item.report.checks.len();
+        let _ = write!(
+            out,
+            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><span class=\"pill {item_pill}\">{status_label}</span></td><td>{check_count}</td></tr>",
+            html_escape(&item.id),
+            html_escape(audio_s),
+            html_escape(cover_s)
+        );
+    }
+    out.push_str("</tbody></table>");
+
+    out.push_str("<h2>Pack Details</h2>");
+    for item in &report.items {
+        let status_label = item.report.overall.as_str().to_uppercase();
+        let item_pill = status_pill_class(item.report.overall);
+        let _ = write!(
+            out,
+            "<section class=\"pack\"><div class=\"pack-head\"><h3><code>{}</code></h3><span class=\"pill {item_pill}\">{status_label}</span></div>",
+            html_escape(&item.id)
+        );
+        write_html_report_body(&mut out, &item.report);
+        out.push_str("</section>");
+    }
+
+    out.push_str("<footer>Generated offline by audio-pack-qc (zero external dependencies, no scripts).</footer></main></body></html>");
     out
 }
