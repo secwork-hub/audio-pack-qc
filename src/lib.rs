@@ -345,6 +345,14 @@ pub fn format_batch_json(report: &BatchReport, strict: bool) -> String {
 }
 
 pub fn format_batch_text(report: &BatchReport, strict: bool) -> String {
+    format_batch_text_with_options(report, strict, false)
+}
+
+pub fn format_batch_text_with_options(
+    report: &BatchReport,
+    strict: bool,
+    summary_only: bool,
+) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "audio-pack-qc batch | root={} | preset={} | overall={} | strict={strict} | total={} pass={} warn={} fail={}\n",
@@ -356,6 +364,17 @@ pub fn format_batch_text(report: &BatchReport, strict: bool) -> String {
         report.summary.warned,
         report.summary.failed
     ));
+
+    if summary_only {
+        for item in &report.items {
+            out.push_str(&format!(
+                "  [{}] {}\n",
+                item.report.overall.as_str().to_uppercase(),
+                item.id
+            ));
+        }
+        return out;
+    }
 
     for item in &report.items {
         let audio_s = item.audio.as_deref().unwrap_or("-");
@@ -381,6 +400,14 @@ pub fn format_batch_text(report: &BatchReport, strict: bool) -> String {
 }
 
 pub fn format_batch_markdown(report: &BatchReport, strict: bool) -> String {
+    format_batch_markdown_with_options(report, strict, false)
+}
+
+pub fn format_batch_markdown_with_options(
+    report: &BatchReport,
+    strict: bool,
+    summary_only: bool,
+) -> String {
     let mut out = String::new();
     let overall = report.overall.as_str().to_uppercase();
     out.push_str(&format!(
@@ -392,6 +419,18 @@ pub fn format_batch_markdown(report: &BatchReport, strict: bool) -> String {
         report.summary.warned,
         report.summary.failed
     ));
+
+    if summary_only {
+        out.push_str("| Item | Audio | Cover | Status |\n");
+        out.push_str("| --- | --- | --- | --- |\n");
+        for item in &report.items {
+            let audio_s = item.audio.as_deref().map(|s| format!("`{}`", md_escape(s))).unwrap_or_else(|| "—".to_string());
+            let cover_s = item.cover.as_deref().map(|s| format!("`{}`", md_escape(s))).unwrap_or_else(|| "—".to_string());
+            let status = item.report.overall.as_str().to_uppercase();
+            out.push_str(&format!("| `{}` | {audio_s} | {cover_s} | {status} |\n", md_escape(&item.id)));
+        }
+        return out;
+    }
 
     out.push_str("| Item | Audio | Cover | Status | Notes |\n");
     out.push_str("| --- | --- | --- | --- | --- |\n");

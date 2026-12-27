@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::image::analyze_image_file;
-use crate::qc::{evaluate_qc, CheckStatus, Preset, QcReport};
+use crate::qc::{evaluate_qc_with_overrides, CheckStatus, Preset, QcOverrides, QcReport};
 use crate::wav::analyze_wav_file;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +125,15 @@ pub fn analyze_directory(
     preset: Preset,
     recursive: bool,
 ) -> Result<BatchReport, String> {
+    analyze_directory_with_overrides(root, preset, recursive, &QcOverrides::default())
+}
+
+pub fn analyze_directory_with_overrides(
+    root: &Path,
+    preset: Preset,
+    recursive: bool,
+    overrides: &QcOverrides,
+) -> Result<BatchReport, String> {
     if !root.exists() {
         return Err(format!("Directory does not exist: '{}'", root.display()));
     }
@@ -150,7 +159,7 @@ pub fn analyze_directory(
                     Some(c) => Some(analyze_image_file(c)?),
                     None => None,
                 };
-                let report = evaluate_qc(preset, Some(audio_report), cover_report);
+                let report = evaluate_qc_with_overrides(Some(audio_report), cover_report, preset, overrides);
                 let audio_rel = to_rel_slash(root, wav_path);
                 let cover_rel = shared_cover.map(|c| to_rel_slash(root, c));
                 items.push(BatchItem {
@@ -164,7 +173,7 @@ pub fn analyze_directory(
         } else {
             for cover_path in &covers {
                 let cover_report = analyze_image_file(cover_path)?;
-                let report = evaluate_qc(preset, None, Some(cover_report));
+                let report = evaluate_qc_with_overrides(None, Some(cover_report), preset, overrides);
                 let cover_rel = to_rel_slash(root, cover_path);
                 items.push(BatchItem {
                     id: cover_rel.clone(),

@@ -21,7 +21,7 @@ Zero-dependency Rust CLI and library for offline quality-control checks on audio
 ## Usage
 
 ```bash
-audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive]] [--preset streaming|promo-reel|telegram] [--format json|text|markdown] [--strict]
+audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only]] [--preset streaming|promo-reel|telegram] [--config <json>] [--format json|text|markdown] [--strict] [--version]
 ```
 
 ### Examples
@@ -66,6 +66,40 @@ Tagged releases (`v*.*.*`) publish cross-platform binaries via GitHub Releases (
 - Linux (`x86_64`): `audio-pack-qc-<tag>-x86_64-linux.tar.gz`
 - Windows (`x86_64`): `audio-pack-qc-<tag>-x86_64-windows.zip`
 - Checksums: `SHA256SUMS.txt`
+
+## GitHub Action (`v0.3.0`)
+
+Use the composite action to verify release packs in CI and post Markdown results to the job summary:
+
+```yaml
+- uses: secwork-hub/audio-pack-qc@v0.3.0
+  with:
+    dir: ./release-packs
+    recursive: "true"
+    preset: streaming
+    format: markdown
+    config: ./qc-overrides.json
+    strict: "true"
+    write-summary: "true"
+```
+
+### Threshold Overrides (`--config <json>`)
+
+Pass a flat JSON object of numeric overrides to customize preset bounds:
+
+```json
+{
+  "lufs_min": -16.0,
+  "lufs_max": -10.0,
+  "true_peak_max": -1.0,
+  "dc_offset_max": 0.002,
+  "lead_silence_max_ms": 200,
+  "trail_silence_max_ms": 1200,
+  "cover_min_width": 1400,
+  "cover_min_height": 1400,
+  "cover_max_mb": 10.0
+}
+```
 
 ## Build & Test
 

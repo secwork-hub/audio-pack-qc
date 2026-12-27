@@ -683,3 +683,151 @@ fn cli_batch_json_text_markdown_and_bad_flag_combos() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn parse_overrides_json_valid_and_invalid() {
+    use audio_pack_qc::qc::parse_overrides_json;
+
+    let empty = parse_overrides_json("{}").unwrap();
+    assert_eq!(empty.lufs_min, None);
+
+    let ok = parse_overrides_json(
+        r#"{"lufs_min": -16.5, "lufs_max": -9.0, "true_peak_max": -1.0, "cover_min_width": 1000, "cover_min_height": 1000, "cover_max_mb": 5.5, "dc_offset_max": 0.002, "lead_silence_max_ms": 200, "trail_silence_max_ms": 1500}"#,
+    )
+    .unwrap();
+    assert_eq!(ok.lufs_min, Some(-16.5));
+    assert_eq!(ok.cover_min_width, Some(1000));
+
+    assert!(parse_overrides_json("[]").is_err());
+    assert!(parse_overrides_json(r#"{"unknown_key": 1}"#).is_err());
+    assert!(parse_overrides_json(r#"{"lufs_min": -10, "lufs_max": -14}"#).is_err());
+    assert!(parse_overrides_json(r#"{"cover_min_width": -5}"#).is_err());
+    assert!(parse_overrides_json(r#"{"cover_max_mb": -1.0}"#).is_err());
+    assert!(parse_overrides_json(r#"{"true_peak_max": NaN}"#).is_err());
+    assert!(parse_overrides_json(r#"{"true_peak_max": Infinity}"#).is_err());
+}
+
+#[test]
+fn cli_version_config_overrides_and_summary_only() {
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+
+    for flag in ["--version", "-V"] {
+        let out = Command::new(bin).arg(flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            concat!("audio-pack-qc ", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    let dir = temp_dir("cli_v030");
+    write_ok_wav(&dir.join("track.wav"));
+    fs::write(dir.join("cover.jpg"), make_jpeg(0xC0, 1280, 720)).unwrap();
+
+    // Cover is 1280x720: passes promo-reel by default, fails when override requires 2000px width.
+    let tight_cfg = dir.join("tight.json");
+    fs::write(&tight_cfg, r#"{"cover_min_width": 2000}"#).unwrap();
+
+    let out_pass = Command::new(bin)
+        .args([
+            "--cover",
+            dir.join("cover.jpg").to_str().unwrap(),
+            "--preset",
+            "promo-reel",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_pass.status.code(), Some(0));
+
+    let out_fail = Command::new(bin)
+        .args([
+            "--cover",
+            dir.join("cover.jpg").to_str().unwrap(),
+            "--preset",
+            "promo-reel",
+            "--config",
+            tight_cfg.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_fail.status.code(), Some(1));
+
+    // Invalid JSON -> exit 2
+    let bad_json = dir.join("bad.json");
+    fs::write(&bad_json, "{not valid}").unwrap();
+    let out_bad = Command::new(bin)
+        .args([
+            "--cover",
+            dir.join("cover.jpg").to_str().unwrap(),
+            "--config",
+            bad_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_bad.status.code(), Some(2));
+
+    // Unknown key -> exit 2
+    let unk_json = dir.join("unk.json");
+    fs::write(&unk_json, r#"{"nope": 1}"#).unwrap();
+    let out_unk = Command::new(bin)
+        .args([
+            "--cover",
+            dir.join("cover.jpg").to_str().unwrap(),
+            "--config",
+            unk_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_unk.status.code(), Some(2));
+
+    // Missing config file -> exit 2
+    let out_missing = Command::new(bin)
+        .args([
+            "--cover",
+            dir.join("cover.jpg").to_str().unwrap(),
+            "--config",
+            dir.join("does-not-exist.json").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_missing.status.code(), Some(2));
+
+    // --summary-only in markdown and text
+    let out_md_sum = Command::new(bin)
+        .args([
+            "--dir",
+            dir.to_str().unwrap(),
+            "--preset",
+            "promo-reel",
+            "--format",
+            "markdown",
+            "--summary-only",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_md_sum.status.code(), Some(0));
+    let md_sum = String::from_utf8_lossy(&out_md_sum.stdout);
+    assert!(md_sum.contains("| Item | Audio | Cover | Status |"));
+    assert!(!md_sum.contains("| Notes |"));
+
+    let out_txt_sum = Command::new(bin)
+        .args([
+            "--dir",
+            dir.to_str().unwrap(),
+            "--preset",
+            "promo-reel",
+            "--format",
+            "text",
+            "--summary-only",
+            "--config",
+            tight_cfg.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_txt_sum.status.code(), Some(1));
+    let txt_sum = String::from_utf8_lossy(&out_txt_sum.stdout);
+    assert!(txt_sum.contains("[FAIL] track.wav"));
+    assert!(!txt_sum.contains("cover.cover_resolution"));
+
+    let _ = fs::remove_dir_all(dir);
+}
