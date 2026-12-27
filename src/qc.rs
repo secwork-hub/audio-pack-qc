@@ -55,6 +55,191 @@ pub struct CheckResult {
     pub reason: String,
 }
 
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QcOverrides {
+    pub lufs_min: Option<f64>,
+    pub lufs_max: Option<f64>,
+    pub true_peak_max: Option<f64>,
+    pub dc_offset_max: Option<f64>,
+    pub lead_silence_max_ms: Option<f64>,
+    pub trail_silence_max_ms: Option<f64>,
+    pub cover_min_width: Option<u32>,
+    pub cover_min_height: Option<u32>,
+    pub cover_max_mb: Option<f64>,
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { bytes: input.as_bytes(), pos: 0 }
+    }
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+            self.pos += 1;
+        }
+    }
+    fn peek(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("Expected '\"' at byte offset {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self.bytes.get(self.pos).copied().ok_or("Unterminated escape in JSON string")?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        _ => return Err(format!("Unsupported escape '\\{}' in config JSON key", esc as char)),
+                    }
+                }
+                c if c < 0x20 => return Err("Unescaped control character in JSON string".to_string()),
+                c if c.is_ascii() => out.push(c as char),
+                _ => return Err("Non-ASCII character in config JSON key".to_string()),
+            }
+        }
+        Err("Unterminated JSON string".to_string())
+    }
+    fn parse_number_str(&mut self) -> Result<&'a str, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') { self.pos += 1; }
+        let int_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() { self.pos += 1; } else { break; }
+        }
+        let int_len = self.pos - int_start;
+        if int_len == 0 {
+            return Err(format!("Invalid JSON number at byte offset {start}: expected digit"));
+        }
+        if int_len > 1 && self.bytes[int_start] == b'0' {
+            return Err(format!("Invalid JSON number at byte offset {start}: leading zero not allowed"));
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let fs = self.pos;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() { self.pos += 1; } else { break; }
+            }
+            if self.pos == fs {
+                return Err(format!("Invalid JSON number at byte offset {start}: expected digit after '.'"));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) { self.pos += 1; }
+            let es = self.pos;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() { self.pos += 1; } else { break; }
+            }
+            if self.pos == es {
+                return Err(format!("Invalid JSON number at byte offset {start}: expected digit in exponent"));
+            }
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "Invalid UTF-8 in JSON number".to_string())
+    }
+}
+
+fn parse_finite_f64(raw: &str, key: &str) -> Result<f64, String> {
+    let val: f64 = raw.parse().map_err(|_| format!("Invalid number '{raw}' for config key '{key}'"))?;
+    if !val.is_finite() {
+        return Err(format!("Non-finite number '{raw}' is not allowed for config key '{key}'"));
+    }
+    Ok(val)
+}
+
+fn parse_non_negative_f64(raw: &str, key: &str) -> Result<f64, String> {
+    let val = parse_finite_f64(raw, key)?;
+    if val < 0.0 {
+        return Err(format!("Config key '{key}' must be non-negative (got {val})"));
+    }
+    Ok(val)
+}
+
+fn parse_u32_dim(raw: &str, key: &str) -> Result<u32, String> {
+    if raw.starts_with('-') || raw.contains('.') || raw.contains('e') || raw.contains('E') {
+        return Err(format!("Config key '{key}' must be a non-negative integer (got {raw})"));
+    }
+    raw.parse::<u32>().map_err(|_| format!("Config key '{key}' must fit in u32 (got {raw})"))
+}
+
+pub fn parse_overrides_json(raw: &str) -> Result<QcOverrides, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Config JSON is empty".to_string());
+    }
+    let mut p = JsonParser::new(trimmed);
+    p.skip_ws();
+    if p.peek() != Some(b'{') {
+        return Err("Config JSON root must be a flat object '{...}'".to_string());
+    }
+    p.pos += 1;
+    p.skip_ws();
+    let mut ov = QcOverrides::default();
+    if p.peek() == Some(b'}') {
+        p.pos += 1;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err("Unexpected trailing content after config JSON object".to_string());
+        }
+        return Ok(ov);
+    }
+    loop {
+        p.skip_ws();
+        let key = p.parse_string()?;
+        p.skip_ws();
+        if p.peek() != Some(b':') {
+            return Err(format!("Expected ':' after key '{key}' in config JSON"));
+        }
+        p.pos += 1;
+        p.skip_ws();
+        let num_str = p.parse_number_str()?;
+        match key.as_str() {
+            "lufs_min" => ov.lufs_min = Some(parse_finite_f64(num_str, &key)?),
+            "lufs_max" => ov.lufs_max = Some(parse_finite_f64(num_str, &key)?),
+            "true_peak_max" => ov.true_peak_max = Some(parse_finite_f64(num_str, &key)?),
+            "dc_offset_max" => ov.dc_offset_max = Some(parse_non_negative_f64(num_str, &key)?),
+            "lead_silence_max_ms" => ov.lead_silence_max_ms = Some(parse_non_negative_f64(num_str, &key)?),
+            "trail_silence_max_ms" => ov.trail_silence_max_ms = Some(parse_non_negative_f64(num_str, &key)?),
+            "cover_min_width" => ov.cover_min_width = Some(parse_u32_dim(num_str, &key)?),
+            "cover_min_height" => ov.cover_min_height = Some(parse_u32_dim(num_str, &key)?),
+            "cover_max_mb" => ov.cover_max_mb = Some(parse_non_negative_f64(num_str, &key)?),
+            _ => return Err(format!("Unknown config override key: '{key}'")),
+        }
+        p.skip_ws();
+        match p.peek() {
+            Some(b',') => p.pos += 1,
+            Some(b'}') => { p.pos += 1; break; }
+            Some(c) => return Err(format!("Expected ',' or '}}' in config JSON, found '{}'", c as char)),
+            None => return Err("Unterminated config JSON object".to_string()),
+        }
+    }
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("Unexpected trailing content after config JSON object".to_string());
+    }
+    if let (Some(min), Some(max)) = (ov.lufs_min, ov.lufs_max) {
+        if min >= max {
+            return Err(format!("Invalid config overrides: lufs_min ({min}) must be less than lufs_max ({max})"));
+        }
+    }
+    Ok(ov)
+}
+
 #[derive(Debug, Clone)]
 pub struct QcReport {
     pub preset: Preset,
@@ -128,13 +313,38 @@ fn audio_thresholds(preset: Preset) -> AudioThresholds {
     }
 }
 
-pub fn evaluate_qc(preset: Preset, audio: Option<WavReport>, cover: Option<ImageReport>) -> QcReport {
+fn apply_audio_overrides(mut t: AudioThresholds, overrides: &QcOverrides) -> AudioThresholds {
+    if let Some(min) = overrides.lufs_min {
+        t.lufs_pass.0 = min;
+        t.lufs_warn.0 = min;
+        if t.lufs_pass.1 < min { t.lufs_pass.1 = min; }
+        if t.lufs_warn.1 < min { t.lufs_warn.1 = min; }
+    }
+    if let Some(max) = overrides.lufs_max {
+        t.lufs_pass.1 = max;
+        t.lufs_warn.1 = max;
+        if t.lufs_pass.0 > max { t.lufs_pass.0 = max; }
+        if t.lufs_warn.0 > max { t.lufs_warn.0 = max; }
+    }
+    if let Some(tp) = overrides.true_peak_max { t.tp_pass = tp; t.tp_warn = tp; }
+    if let Some(dc) = overrides.dc_offset_max { t.dc_pass = dc; t.dc_warn = dc; }
+    if let Some(lead) = overrides.lead_silence_max_ms { t.lead_ms_pass = lead; t.lead_ms_warn = lead; }
+    if let Some(trail) = overrides.trail_silence_max_ms { t.trail_ms_pass = trail; t.trail_ms_warn = trail; }
+    t
+}
+
+pub fn evaluate_qc_with_overrides(
+    audio: Option<WavReport>,
+    cover: Option<ImageReport>,
+    preset: Preset,
+    overrides: &QcOverrides,
+) -> QcReport {
     let mut checks = Vec::new();
     if let Some(ref w) = audio {
-        evaluate_audio(preset, w, &mut checks);
+        evaluate_audio(preset, w, overrides, &mut checks);
     }
     if let Some(ref img) = cover {
-        evaluate_cover(preset, img, &mut checks);
+        evaluate_cover(preset, img, overrides, &mut checks);
     }
     let overall = if checks.iter().any(|c| c.status == CheckStatus::Fail) {
         CheckStatus::Fail
@@ -146,12 +356,16 @@ pub fn evaluate_qc(preset: Preset, audio: Option<WavReport>, cover: Option<Image
     QcReport { preset, overall, audio, cover, checks }
 }
 
+pub fn evaluate_qc(preset: Preset, audio: Option<WavReport>, cover: Option<ImageReport>) -> QcReport {
+    evaluate_qc_with_overrides(audio, cover, preset, &QcOverrides::default())
+}
+
 fn push_check(checks: &mut Vec<CheckResult>, area: &'static str, id: &'static str, status: CheckStatus, reason: String) {
     checks.push(CheckResult { area, id, status, reason });
 }
 
-fn evaluate_audio(preset: Preset, w: &WavReport, checks: &mut Vec<CheckResult>) {
-    let t = audio_thresholds(preset);
+fn evaluate_audio(preset: Preset, w: &WavReport, overrides: &QcOverrides, checks: &mut Vec<CheckResult>) {
+    let t = apply_audio_overrides(audio_thresholds(preset), overrides);
 
     if w.sample_rate >= 44_100 {
         push_check(checks, "audio", "sample_rate", CheckStatus::Pass, format!("{} Hz meets >= 44100 Hz", w.sample_rate));
@@ -215,7 +429,7 @@ fn evaluate_audio(preset: Preset, w: &WavReport, checks: &mut Vec<CheckResult>) 
     }
 }
 
-fn evaluate_cover(preset: Preset, img: &ImageReport, checks: &mut Vec<CheckResult>) {
+fn evaluate_cover(preset: Preset, img: &ImageReport, overrides: &QcOverrides, checks: &mut Vec<CheckResult>) {
     let min_dim = img.width.min(img.height);
     let ar = img.aspect_ratio;
     let size_mb = img.size_bytes as f64 / (1024.0 * 1024.0);
@@ -230,14 +444,16 @@ fn evaluate_cover(preset: Preset, img: &ImageReport, checks: &mut Vec<CheckResul
             } else {
                 push_check(checks, "cover", "cover_aspect_ratio", CheckStatus::Fail, format!("Aspect ratio {:.3} is not 1:1 square required for streaming", ar));
             }
-            if min_dim >= 1400 {
+            if overrides.cover_min_width.is_some() || overrides.cover_min_height.is_some() {
+            } else if min_dim >= 1400 {
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Pass, format!("{}x{} meets >= 1400px min dimension", img.width, img.height));
             } else if min_dim >= 600 {
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Warn, format!("{}x{} below recommended 1400px min dimension", img.width, img.height));
             } else {
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Fail, format!("{}x{} below 600px minimum dimension", img.width, img.height));
             }
-            check_size(size_mb, 10.0, 20.0, checks);
+            let (sp, sw) = overrides.cover_max_mb.map(|m| (m, m)).unwrap_or((10.0, 20.0));
+            check_size(size_mb, sp, sw, checks);
         }
         Preset::PromoReel => {
             let standard = (ar - (16.0 / 9.0)).abs() <= 0.08 || (ar - (9.0 / 16.0)).abs() <= 0.08 || (ar - 1.0).abs() <= 0.08;
@@ -248,14 +464,16 @@ fn evaluate_cover(preset: Preset, img: &ImageReport, checks: &mut Vec<CheckResul
             } else {
                 push_check(checks, "cover", "cover_aspect_ratio", CheckStatus::Fail, format!("Aspect ratio {:.3} outside [0.5, 2.0] promo bounds", ar));
             }
-            if min_dim >= 720 {
+            if overrides.cover_min_width.is_some() || overrides.cover_min_height.is_some() {
+            } else if min_dim >= 720 {
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Pass, format!("{}x{} meets >= 720px min dimension", img.width, img.height));
             } else if min_dim >= 480 {
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Warn, format!("{}x{} below recommended 720px min dimension", img.width, img.height));
             } else {
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Fail, format!("{}x{} below 480px minimum dimension", img.width, img.height));
             }
-            check_size(size_mb, 5.0, 10.0, checks);
+            let (sp, sw) = overrides.cover_max_mb.map(|m| (m, m)).unwrap_or((5.0, 10.0));
+            check_size(size_mb, sp, sw, checks);
         }
         Preset::Telegram => {
             if (0.75..=2.0).contains(&ar) {
@@ -265,14 +483,25 @@ fn evaluate_cover(preset: Preset, img: &ImageReport, checks: &mut Vec<CheckResul
             } else {
                 push_check(checks, "cover", "cover_aspect_ratio", CheckStatus::Fail, format!("Aspect ratio {:.3} outside [0.5, 2.5] Telegram bounds", ar));
             }
-            if img.width >= 640 && img.height >= 360 {
+            if overrides.cover_min_width.is_some() || overrides.cover_min_height.is_some() {
+            } else if img.width >= 640 && img.height >= 360 {
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Pass, format!("{}x{} meets >= 640x360", img.width, img.height));
             } else if min_dim >= 320 {
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Warn, format!("{}x{} below recommended 640x360", img.width, img.height));
             } else {
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Fail, format!("{}x{} below 320px minimum dimension", img.width, img.height));
             }
-            check_size(size_mb, 5.0, 10.0, checks);
+            let (sp, sw) = overrides.cover_max_mb.map(|m| (m, m)).unwrap_or((5.0, 10.0));
+            check_size(size_mb, sp, sw, checks);
+        }
+    }
+    if overrides.cover_min_width.is_some() || overrides.cover_min_height.is_some() {
+        let req_w = overrides.cover_min_width.unwrap_or(0);
+        let req_h = overrides.cover_min_height.unwrap_or(0);
+        if img.width >= req_w && img.height >= req_h {
+            push_check(checks, "cover", "cover_resolution", CheckStatus::Pass, format!("{}x{} meets override >= {}x{}", img.width, img.height, req_w, req_h));
+        } else {
+            push_check(checks, "cover", "cover_resolution", CheckStatus::Fail, format!("{}x{} below override minimum {}x{}", img.width, img.height, req_w, req_h));
         }
     }
 }

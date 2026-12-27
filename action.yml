@@ -1,0 +1,117 @@
+name: "audio-pack-qc"
+description: "Run offline audio and cover release pack quality-control checks using the zero-dependency audio-pack-qc CLI."
+
+inputs:
+  version:
+    description: "Release tag of audio-pack-qc to download (for example v0.3.0)."
+    required: false
+    default: "v0.3.0"
+  audio:
+    description: "Path to a WAV file for single-pack QC."
+    required: false
+    default: ""
+  cover:
+    description: "Path to a JPEG or PNG cover image for single-pack QC."
+    required: false
+    default: ""
+  dir:
+    description: "Directory path for batch QC mode."
+    required: false
+    default: ""
+  recursive:
+    description: "Recursively scan subdirectories in --dir batch mode."
+    required: false
+    default: "false"
+  preset:
+    description: "QC preset: streaming, promo-reel, or telegram."
+    required: false
+    default: "streaming"
+  format:
+    description: "Output format: markdown, text, or json."
+    required: false
+    default: "markdown"
+  config:
+    description: "Optional path to a JSON file with threshold overrides."
+    required: false
+    default: ""
+  strict:
+    description: "Treat warnings as failures (exit code 1)."
+    required: false
+    default: "false"
+  write-summary:
+    description: "Write markdown output to GITHUB_STEP_SUMMARY when true."
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: "Exit code returned by audio-pack-qc."
+    value: ${{ steps.run-qc.outputs.exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download and verify audio-pack-qc
+      id: download
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        WORKDIR="$(mktemp -d)"
+        echo "workdir=${WORKDIR}" >> "$GITHUB_OUTPUT"
+        ARCHIVE="audio-pack-qc-${VERSION}-x86_64-linux.tar.gz"
+        BASE_URL="https://github.com/secwork-hub/audio-pack-qc/releases/download/${VERSION}"
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${WORKDIR}/${ARCHIVE}"
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${WORKDIR}/SHA256SUMS.txt"
+        (cd "${WORKDIR}" && sha256sum --ignore-missing -c SHA256SUMS.txt)
+        tar -xzf "${WORKDIR}/${ARCHIVE}" -C "${WORKDIR}"
+        BIN="$(find "${WORKDIR}" -type f -name audio-pack-qc -print -quit)"
+        chmod +x "${BIN}"
+        echo "bin=${BIN}" >> "$GITHUB_OUTPUT"
+
+    - name: Run audio-pack-qc
+      id: run-qc
+      shell: bash
+      env:
+        BIN: ${{ steps.download.outputs.bin }}
+        INPUT_AUDIO: ${{ inputs.audio }}
+        INPUT_COVER: ${{ inputs.cover }}
+        INPUT_DIR: ${{ inputs.dir }}
+        INPUT_RECURSIVE: ${{ inputs.recursive }}
+        INPUT_PRESET: ${{ inputs.preset }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        set -uo pipefail
+        ARGS=(--preset "${INPUT_PRESET}" --format "${INPUT_FORMAT}")
+        if [[ -n "${INPUT_DIR}" ]]; then
+          ARGS+=(--dir "${INPUT_DIR}")
+          if [[ "${INPUT_RECURSIVE}" == "true" ]]; then
+            ARGS+=(--recursive)
+          fi
+        else
+          if [[ -n "${INPUT_AUDIO}" ]]; then
+            ARGS+=(--audio "${INPUT_AUDIO}")
+          fi
+          if [[ -n "${INPUT_COVER}" ]]; then
+            ARGS+=(--cover "${INPUT_COVER}")
+          fi
+        fi
+        if [[ -n "${INPUT_CONFIG}" ]]; then
+          ARGS+=(--config "${INPUT_CONFIG}")
+        fi
+        if [[ "${INPUT_STRICT}" == "true" ]]; then
+          ARGS+=(--strict)
+        fi
+        OUTPUT_FILE="$(mktemp)"
+        "${BIN}" "${ARGS[@]}" | tee "${OUTPUT_FILE}"
+        RC="${PIPESTATUS[0]}"
+        echo "exit-code=${RC}" >> "$GITHUB_OUTPUT"
+        if [[ "${WRITE_SUMMARY}" == "true" && "${INPUT_FORMAT}" == "markdown" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          cat "${OUTPUT_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+        rm -f "${OUTPUT_FILE}"
+        exit "${RC}"
