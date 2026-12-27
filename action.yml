@@ -7,9 +7,9 @@ branding:
 
 inputs:
   version:
-    description: "Release tag of audio-pack-qc to download (for example v0.4.0)."
+    description: "Release tag of audio-pack-qc to download (for example v0.5.0)."
     required: false
-    default: "v0.4.0"
+    default: "v0.5.0"
   audio:
     description: "Path to a WAV file for single-pack QC."
     required: false
@@ -27,7 +27,7 @@ inputs:
     required: false
     default: "false"
   preset:
-    description: "QC preset: streaming, promo-reel, or telegram."
+    description: "QC preset: streaming, promo-reel, telegram, podcast, or youtube."
     required: false
     default: "streaming"
   format:

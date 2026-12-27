@@ -5,7 +5,9 @@ use std::process;
 
 use audio_pack_qc::batch::analyze_directory_with_overrides;
 use audio_pack_qc::image::analyze_image_file;
-use audio_pack_qc::qc::{evaluate_qc_with_overrides, parse_overrides_json, Preset, QcOverrides};
+use audio_pack_qc::qc::{
+    default_config_json, evaluate_qc_with_overrides, parse_overrides_json, Preset, QcOverrides,
+};
 use audio_pack_qc::wav::analyze_wav_file;
 use audio_pack_qc::{
     format_batch_github, format_batch_html, format_batch_json, format_batch_markdown_with_options,
@@ -23,12 +25,13 @@ struct CliArgs {
     format: String,
     strict: bool,
     config: Option<PathBuf>,
+    init_config: Option<String>,
     summary_only: bool,
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only]] [--preset streaming|promo-reel|telegram] [--config <json>] [--format json|text|markdown|github|html] [--strict] [--version]"
+        "Usage: audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only]] [--preset streaming|promo-reel|telegram|podcast|youtube] [--config <json>] [--init-config <path|->] [--format json|text|markdown|github|html] [--strict] [--version]"
     );
 }
 
@@ -41,6 +44,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut format = "text".to_string();
     let mut strict = false;
     let mut config: Option<PathBuf> = None;
+    let mut init_config: Option<String> = None;
     let mut summary_only = false;
 
     let mut it = env::args().skip(1);
@@ -67,6 +71,12 @@ fn parse_args() -> Result<CliArgs, String> {
                 let val = it.next().ok_or_else(|| "Missing value for --config".to_string())?;
                 config = Some(PathBuf::from(val));
             }
+            "--init-config" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "Missing value for --init-config".to_string())?;
+                init_config = Some(val);
+            }
             "--summary-only" => summary_only = true,
             "--format" => {
                 let val = it.next().ok_or_else(|| "Missing value for --format".to_string())?;
@@ -90,6 +100,21 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
+    if init_config.is_some() {
+        return Ok(CliArgs {
+            audio,
+            cover,
+            dir,
+            recursive,
+            preset,
+            format,
+            strict,
+            config,
+            init_config,
+            summary_only,
+        });
+    }
+
     if dir.is_some() {
         if audio.is_some() || cover.is_some() {
             return Err("--dir cannot be combined with --audio or --cover".to_string());
@@ -100,7 +125,18 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("Provide --dir <path> or at least one of --audio or --cover".to_string());
     }
 
-    Ok(CliArgs { audio, cover, dir, recursive, preset, format, strict, config, summary_only })
+    Ok(CliArgs {
+        audio,
+        cover,
+        dir,
+        recursive,
+        preset,
+        format,
+        strict,
+        config,
+        init_config,
+        summary_only,
+    })
 }
 
 fn load_overrides(path: &Option<PathBuf>) -> Result<QcOverrides, String> {
@@ -115,6 +151,18 @@ fn load_overrides(path: &Option<PathBuf>) -> Result<QcOverrides, String> {
 
 fn run() -> Result<i32, String> {
     let args = parse_args()?;
+    if let Some(ref target) = args.init_config {
+        let json = default_config_json(args.preset);
+        if target == "-" {
+            print!("{json}");
+        } else {
+            fs::write(target, &json)
+                .map_err(|e| format!("Failed to write config '{}': {e}", target))?;
+            eprintln!("Wrote default {} config to {}", args.preset.as_str(), target);
+        }
+        return Ok(0);
+    }
+
     let overrides = load_overrides(&args.config)?;
 
     if let Some(ref dir) = args.dir {

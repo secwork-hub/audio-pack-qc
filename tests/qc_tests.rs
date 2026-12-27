@@ -1096,7 +1096,7 @@ fn test_cli_github_html_and_version_v040() {
     assert_eq!(ver.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&ver.stdout).trim(),
-        "audio-pack-qc 0.4.0"
+        "audio-pack-qc 0.5.0"
     );
 
     let dir = temp_dir("v040_cli");
@@ -1157,4 +1157,228 @@ fn test_cli_github_html_and_version_v040() {
     assert!(String::from_utf8_lossy(&bad_fmt.stderr).contains("html"));
 
     let _ = fs::remove_dir_all(dir);
+}
+
+fn make_wav_with_lufs(lufs: f64, true_peak_dbtp: f64) -> audio_pack_qc::wav::WavReport {
+    audio_pack_qc::wav::WavReport {
+        sample_rate: 48_000,
+        channels: 2,
+        bits_per_sample: 24,
+        audio_format: "PCM".to_string(),
+        num_frames: 48_000,
+        duration_sec: 1.0,
+        sample_peak_dbfs: Some(true_peak_dbtp - 0.1),
+        clipping_samples: 0,
+        true_peak_dbtp: Some(true_peak_dbtp),
+        rms_dbfs: Some(lufs),
+        dc_offset: 0.0,
+        integrated_lufs: Some(lufs),
+        stereo_correlation: Some(0.95),
+        leading_silence_ms: 0.0,
+        trailing_silence_ms: 0.0,
+    }
+}
+
+fn make_image_report(width: u32, height: u32, size_bytes: u64) -> audio_pack_qc::image::ImageReport {
+    audio_pack_qc::image::ImageReport {
+        format: "PNG".to_string(),
+        width,
+        height,
+        aspect_ratio: width as f64 / height as f64,
+        size_bytes,
+    }
+}
+
+#[test]
+fn qc_preset_podcast_pass() {
+    let wav = make_wav_with_lufs(-16.0, -1.2);
+    let cover = make_image_report(1400, 1400, 1_500_000);
+    let report = evaluate_qc(Preset::Podcast, Some(wav), Some(cover));
+    assert_eq!(report.preset, Preset::Podcast);
+    assert_eq!(report.overall, CheckStatus::Pass);
+    assert_eq!(report.exit_code(true), 0);
+
+    let json = format_json(&report, false);
+    assert!(json.contains("\"preset\": \"podcast\""));
+    assert!(json.contains("\"overall\": \"pass\""));
+}
+
+#[test]
+fn qc_preset_podcast_fail_and_warn() {
+    // LUFS too quiet (-22) fails, cover 1000x1000 warns, cover 3200x3200 fails, non-square fails, >5 MiB fails
+    let bad_audio = evaluate_qc(Preset::Podcast, Some(make_wav_with_lufs(-22.0, -1.2)), None);
+    assert_eq!(bad_audio.overall, CheckStatus::Fail);
+    assert!(bad_audio
+        .checks
+        .iter()
+        .any(|c| c.id == "integrated_lufs" && c.status == CheckStatus::Fail));
+
+    let warn_tp = evaluate_qc(Preset::Podcast, Some(make_wav_with_lufs(-16.0, -0.7)), None);
+    assert_eq!(warn_tp.overall, CheckStatus::Warn);
+
+    let fail_tp = evaluate_qc(Preset::Podcast, Some(make_wav_with_lufs(-16.0, -0.3)), None);
+    assert_eq!(fail_tp.overall, CheckStatus::Fail);
+
+    let warn_res = evaluate_qc(Preset::Podcast, None, Some(make_image_report(1000, 1000, 500_000)));
+    assert_eq!(warn_res.overall, CheckStatus::Warn);
+
+    let fail_low_res = evaluate_qc(Preset::Podcast, None, Some(make_image_report(500, 500, 100_000)));
+    assert_eq!(fail_low_res.overall, CheckStatus::Fail);
+
+    let fail_high_res = evaluate_qc(Preset::Podcast, None, Some(make_image_report(3200, 3200, 500_000)));
+    assert_eq!(fail_high_res.overall, CheckStatus::Fail);
+
+    let fail_ar = evaluate_qc(Preset::Podcast, None, Some(make_image_report(1600, 900, 500_000)));
+    assert_eq!(fail_ar.overall, CheckStatus::Fail);
+
+    let fail_size = evaluate_qc(
+        Preset::Podcast,
+        None,
+        Some(make_image_report(1400, 1400, 6 * 1024 * 1024)),
+    );
+    assert_eq!(fail_size.overall, CheckStatus::Fail);
+}
+
+#[test]
+fn qc_preset_youtube_pass() {
+    let wav = make_wav_with_lufs(-14.0, -1.2);
+    let cover = make_image_report(1280, 720, 1_000_000);
+    let report = evaluate_qc(Preset::Youtube, Some(wav), Some(cover));
+    assert_eq!(report.preset, Preset::Youtube);
+    assert_eq!(report.overall, CheckStatus::Pass);
+    assert_eq!(report.exit_code(true), 0);
+
+    let text = format_text(&report, false);
+    assert!(text.contains("preset=youtube"));
+    assert!(text.contains("overall=PASS"));
+}
+
+#[test]
+fn qc_preset_youtube_fail_cover_and_size() {
+    let fail_size = evaluate_qc(
+        Preset::Youtube,
+        Some(make_wav_with_lufs(-14.0, -1.1)),
+        Some(make_image_report(1280, 720, 2 * 1024 * 1024 + 1024)),
+    );
+    assert_eq!(fail_size.overall, CheckStatus::Fail);
+    assert!(fail_size
+        .checks
+        .iter()
+        .any(|c| c.id == "cover_size" && c.status == CheckStatus::Fail));
+
+    let fail_ar = evaluate_qc(
+        Preset::Youtube,
+        None,
+        Some(make_image_report(1400, 1400, 500_000)),
+    );
+    assert_eq!(fail_ar.overall, CheckStatus::Fail);
+    assert!(fail_ar
+        .checks
+        .iter()
+        .any(|c| c.id == "cover_aspect_ratio" && c.status == CheckStatus::Fail));
+
+    let fail_res = evaluate_qc(
+        Preset::Youtube,
+        None,
+        Some(make_image_report(640, 360, 200_000)),
+    );
+    assert_eq!(fail_res.overall, CheckStatus::Fail);
+
+    let fail_lufs = evaluate_qc(
+        Preset::Youtube,
+        Some(make_wav_with_lufs(-20.0, -1.2)),
+        None,
+    );
+    assert_eq!(fail_lufs.overall, CheckStatus::Fail);
+}
+
+#[test]
+fn default_config_json_roundtrip_all_presets() {
+    let cases = [
+        (Preset::Streaming, -16.0, -10.0, 1400, 1400, 10.0),
+        (Preset::PromoReel, -16.0, -9.0, 720, 720, 5.0),
+        (Preset::Telegram, -18.0, -11.0, 640, 360, 5.0),
+        (Preset::Podcast, -18.0, -14.0, 1400, 1400, 5.0),
+        (Preset::Youtube, -16.0, -12.0, 1280, 720, 2.0),
+    ];
+    for (preset, lmin, lmax, cw, ch, max_mb) in cases {
+        let parsed_preset = Preset::parse(preset.as_str()).unwrap();
+        assert_eq!(parsed_preset, preset);
+        let raw = audio_pack_qc::qc::default_config_json(preset);
+        let ov = audio_pack_qc::qc::parse_overrides_json(&raw).unwrap();
+        assert_eq!(ov.lufs_min, Some(lmin));
+        assert_eq!(ov.lufs_max, Some(lmax));
+        assert_eq!(ov.cover_min_width, Some(cw));
+        assert_eq!(ov.cover_min_height, Some(ch));
+        assert_eq!(ov.cover_max_mb, Some(max_mb));
+    }
+}
+
+#[test]
+fn cli_init_config_stdout() {
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let out = Command::new(bin)
+        .args(["--preset", "podcast", "--init-config", "-"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let ov = audio_pack_qc::qc::parse_overrides_json(&stdout).unwrap();
+    assert_eq!(ov.lufs_min, Some(-18.0));
+    assert_eq!(ov.lufs_max, Some(-14.0));
+    assert_eq!(ov.cover_min_width, Some(1400));
+    assert_eq!(ov.cover_max_mb, Some(5.0));
+}
+
+#[test]
+fn cli_init_config_file_and_use_with_config() {
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let dir = temp_dir("v050_init_cfg");
+    let cfg_path = dir.join("youtube.json");
+    let cover_path = dir.join("thumb.png");
+    fs::write(&cover_path, make_png(1280, 720)).unwrap();
+
+    let init = Command::new(bin)
+        .args([
+            "--preset",
+            "youtube",
+            "--init-config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+    assert!(cfg_path.exists());
+    assert!(String::from_utf8_lossy(&init.stderr).contains("youtube"));
+
+    let run = Command::new(bin)
+        .args([
+            "--cover",
+            cover_path.to_str().unwrap(),
+            "--preset",
+            "youtube",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("\"preset\": \"youtube\""));
+    assert!(out.contains("\"overall\": \"pass\""));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cli_version_v050() {
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let out = Command::new(bin).arg("--version").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "audio-pack-qc 0.5.0"
+    );
 }
