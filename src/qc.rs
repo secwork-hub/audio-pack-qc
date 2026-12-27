@@ -6,6 +6,8 @@ pub enum Preset {
     Streaming,
     PromoReel,
     Telegram,
+    Podcast,
+    Youtube,
 }
 
 impl Preset {
@@ -14,8 +16,10 @@ impl Preset {
             "streaming" => Ok(Self::Streaming),
             "promo-reel" => Ok(Self::PromoReel),
             "telegram" => Ok(Self::Telegram),
+            "podcast" => Ok(Self::Podcast),
+            "youtube" => Ok(Self::Youtube),
             _ => Err(format!(
-                "Unknown preset '{}'; expected one of: streaming, promo-reel, telegram",
+                "Unknown preset '{}'; expected one of: streaming, promo-reel, telegram, podcast, youtube",
                 s
             )),
         }
@@ -26,6 +30,8 @@ impl Preset {
             Self::Streaming => "streaming",
             Self::PromoReel => "promo-reel",
             Self::Telegram => "telegram",
+            Self::Podcast => "podcast",
+            Self::Youtube => "youtube",
         }
     }
 }
@@ -310,7 +316,54 @@ fn audio_thresholds(preset: Preset) -> AudioThresholds {
             trail_ms_pass: 1000.0,
             trail_ms_warn: 2500.0,
         },
+        Preset::Podcast => AudioThresholds {
+            lufs_pass: (-18.0, -14.0),
+            lufs_warn: (-20.0, -12.0),
+            tp_pass: -1.0,
+            tp_warn: -0.5,
+            dc_pass: 0.001,
+            dc_warn: 0.01,
+            lead_ms_pass: 250.0,
+            lead_ms_warn: 1000.0,
+            trail_ms_pass: 1500.0,
+            trail_ms_warn: 3000.0,
+        },
+        Preset::Youtube => AudioThresholds {
+            lufs_pass: (-16.0, -12.0),
+            lufs_warn: (-18.0, -10.5),
+            tp_pass: -1.0,
+            tp_warn: -0.5,
+            dc_pass: 0.001,
+            dc_warn: 0.01,
+            lead_ms_pass: 250.0,
+            lead_ms_warn: 1000.0,
+            trail_ms_pass: 1500.0,
+            trail_ms_warn: 3000.0,
+        },
     }
+}
+
+pub fn default_config_json(preset: Preset) -> String {
+    let t = audio_thresholds(preset);
+    let (cover_w, cover_h, cover_max_mb) = match preset {
+        Preset::Streaming => (1400, 1400, 10.0),
+        Preset::PromoReel => (720, 720, 5.0),
+        Preset::Telegram => (640, 360, 5.0),
+        Preset::Podcast => (1400, 1400, 5.0),
+        Preset::Youtube => (1280, 720, 2.0),
+    };
+    format!(
+        "{{\n  \"lufs_min\": {:.1},\n  \"lufs_max\": {:.1},\n  \"true_peak_max\": {:.1},\n  \"dc_offset_max\": {:.3},\n  \"lead_silence_max_ms\": {:.0},\n  \"trail_silence_max_ms\": {:.0},\n  \"cover_min_width\": {},\n  \"cover_min_height\": {},\n  \"cover_max_mb\": {:.1}\n}}\n",
+        t.lufs_pass.0,
+        t.lufs_pass.1,
+        t.tp_pass,
+        t.dc_pass,
+        t.lead_ms_pass,
+        t.trail_ms_pass,
+        cover_w,
+        cover_h,
+        cover_max_mb,
+    )
 }
 
 fn apply_audio_overrides(mut t: AudioThresholds, overrides: &QcOverrides) -> AudioThresholds {
@@ -492,6 +545,40 @@ fn evaluate_cover(preset: Preset, img: &ImageReport, overrides: &QcOverrides, ch
                 push_check(checks, "cover", "cover_resolution", CheckStatus::Fail, format!("{}x{} below 320px minimum dimension", img.width, img.height));
             }
             let (sp, sw) = overrides.cover_max_mb.map(|m| (m, m)).unwrap_or((5.0, 10.0));
+            check_size(size_mb, sp, sw, checks);
+        }
+        Preset::Podcast => {
+            if (0.98..=1.02).contains(&ar) {
+                push_check(checks, "cover", "cover_aspect_ratio", CheckStatus::Pass, format!("Aspect ratio {:.3} matches 1:1 podcast square", ar));
+            } else {
+                push_check(checks, "cover", "cover_aspect_ratio", CheckStatus::Fail, format!("Aspect ratio {:.3} is not 1:1 square [0.98, 1.02] required for podcast cover", ar));
+            }
+            if overrides.cover_min_width.is_some() || overrides.cover_min_height.is_some() {
+            } else if img.width > 3000 || img.height > 3000 {
+                push_check(checks, "cover", "cover_resolution", CheckStatus::Fail, format!("{}x{} exceeds 3000x3000 maximum podcast cover resolution", img.width, img.height));
+            } else if img.width >= 1400 && img.height >= 1400 {
+                push_check(checks, "cover", "cover_resolution", CheckStatus::Pass, format!("{}x{} meets 1400x1400..=3000x3000 podcast cover spec", img.width, img.height));
+            } else if img.width >= 600 && img.height >= 600 {
+                push_check(checks, "cover", "cover_resolution", CheckStatus::Warn, format!("{}x{} below recommended 1400x1400 podcast cover resolution", img.width, img.height));
+            } else {
+                push_check(checks, "cover", "cover_resolution", CheckStatus::Fail, format!("{}x{} below 600x600 minimum podcast cover resolution", img.width, img.height));
+            }
+            let (sp, sw) = overrides.cover_max_mb.map(|m| (m, m)).unwrap_or((5.0, 5.0));
+            check_size(size_mb, sp, sw, checks);
+        }
+        Preset::Youtube => {
+            if (1.70..=1.85).contains(&ar) {
+                push_check(checks, "cover", "cover_aspect_ratio", CheckStatus::Pass, format!("Aspect ratio {:.3} matches 16:9 YouTube thumbnail", ar));
+            } else {
+                push_check(checks, "cover", "cover_aspect_ratio", CheckStatus::Fail, format!("Aspect ratio {:.3} outside [1.70, 1.85] YouTube 16:9 thumbnail range", ar));
+            }
+            if overrides.cover_min_width.is_some() || overrides.cover_min_height.is_some() {
+            } else if img.width >= 1280 && img.height >= 720 {
+                push_check(checks, "cover", "cover_resolution", CheckStatus::Pass, format!("{}x{} meets >= 1280x720 YouTube thumbnail resolution", img.width, img.height));
+            } else {
+                push_check(checks, "cover", "cover_resolution", CheckStatus::Fail, format!("{}x{} below 1280x720 minimum YouTube thumbnail resolution", img.width, img.height));
+            }
+            let (sp, sw) = overrides.cover_max_mb.map(|m| (m, m)).unwrap_or((2.0, 2.0));
             check_size(size_mb, sp, sw, checks);
         }
     }

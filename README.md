@@ -15,13 +15,13 @@ Zero-dependency Rust CLI and library for offline quality-control checks on audio
   - `leading_silence_ms`, `trailing_silence_ms` (-60 dBFS threshold)
 - **Cover Header Parser (`src/image.rs`)**: JPEG (`SOF0`/`SOF1`/`SOF2`) and PNG (`IHDR`) dimension, aspect ratio, file size, and corruption/truncation detection.
 - **Batch Directory Mode (`src/batch.rs`)**: deterministic directory traversal (`--dir <path>`, default depth 1, `--recursive` for full tree) with automatic `.wav` + cover pairing inside each folder.
-- **QC Presets (`src/qc.rs`)**: `streaming`, `promo-reel`, and `telegram` with structured `pass` / `warn` / `fail` checks and concrete reasons.
+- **QC Presets (`src/qc.rs`)**: `streaming`, `promo-reel`, `telegram`, `podcast`, and `youtube` with structured `pass` / `warn` / `fail` checks and concrete reasons.
 - **Output Formats (`src/lib.rs`)**: `text`, `json`, GitHub-Flavored `markdown`, GitHub Actions workflow annotations (`github`), and self-contained dark-mode HTML5 (`html`) for both single-pack and batch runs.
 
 ## Usage
 
 ```bash
-audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only]] [--preset streaming|promo-reel|telegram] [--config <json>] [--format json|text|markdown|github|html] [--strict] [--version]
+audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only]] [--preset streaming|promo-reel|telegram|podcast|youtube] [--config <json>] [--init-config <path|->] [--format json|text|markdown|github|html] [--strict] [--version]
 ```
 
 ### Examples
@@ -77,12 +77,29 @@ Tagged releases (`v*.*.*`) publish cross-platform binaries via GitHub Releases (
 - Windows (`x86_64`): `audio-pack-qc-<tag>-x86_64-windows.zip`
 - Checksums: `SHA256SUMS.txt`
 
-## GitHub Action (`v0.4.0`)
+## Presets
+
+| Preset | Target LUFS | Pass Range | Warn Range | True Peak (pass / warn) | Cover Spec |
+| --- | --- | --- | --- | --- | --- |
+| `streaming` | -14.0 | [-16.0, -10.0] | [-20.0, -8.0] | -1.0 / -0.5 dBTP | 1:1 square, >=1400px, <=10 MiB |
+| `promo-reel` | -14.0 | [-16.0, -9.0] | [-20.0, -7.0] | -1.0 / -0.1 dBTP | 16:9/9:16/1:1, >=720px, <=5 MiB |
+| `telegram` | -14.0 | [-18.0, -11.0] | [-24.0, -8.0] | -1.0 / -0.3 dBTP | [0.75, 2.0], >=640x360, <=5 MiB |
+| `podcast` | -16.0 | [-18.0, -14.0] | [-20.0, -12.0] | -1.0 / -0.5 dBTP | 1:1 square [0.98, 1.02], 1400x1400..=3000x3000, <=5 MiB |
+| `youtube` | -14.0 | [-16.0, -12.0] | [-18.0, -10.5] | -1.0 / -0.5 dBTP | 16:9 [1.70, 1.85], >=1280x720, <=2 MiB |
+
+Generate a starter override config for any preset with `--init-config`:
+
+```bash
+audio-pack-qc --preset podcast --init-config -
+audio-pack-qc --preset youtube --init-config ./qc-youtube.json
+```
+
+## GitHub Action (`v0.5.0`)
 
 Use the composite action to verify release packs in CI and post Markdown results to the job summary:
 
 ```yaml
-- uses: secwork-hub/audio-pack-qc@v0.4.0
+- uses: secwork-hub/audio-pack-qc@v0.5.0
   with:
     dir: ./release-packs
     recursive: "true"
