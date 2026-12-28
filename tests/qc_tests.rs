@@ -1096,7 +1096,7 @@ fn test_cli_github_html_and_version_v040() {
     assert_eq!(ver.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&ver.stdout).trim(),
-        "audio-pack-qc 0.5.0"
+        "audio-pack-qc 0.6.0"
     );
 
     let dir = temp_dir("v040_cli");
@@ -1373,12 +1373,365 @@ fn cli_init_config_file_and_use_with_config() {
 }
 
 #[test]
-fn cli_version_v050() {
+fn cli_version_v060() {
     let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
     let out = Command::new(bin).arg("--version").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "audio-pack-qc 0.5.0"
+        "audio-pack-qc 0.6.0"
     );
+}
+
+// =============================================================================
+// v0.6.0 tests: pack-to-pack --compare diff, --max-regressions, --format sarif
+// =============================================================================
+
+fn make_batch_item(
+    id: &str,
+    lufs: f64,
+    true_peak_dbtp: f64,
+    preset: Preset,
+) -> audio_pack_qc::batch::BatchItem {
+    let report = evaluate_qc(preset, Some(make_wav_with_lufs(lufs, true_peak_dbtp)), None);
+    audio_pack_qc::batch::BatchItem {
+        id: id.to_string(),
+        dir: ".".to_string(),
+        audio: Some(id.to_string()),
+        cover: None,
+        report,
+    }
+}
+
+fn make_batch_report(root: &str, preset: Preset, items: Vec<audio_pack_qc::batch::BatchItem>) -> audio_pack_qc::batch::BatchReport {
+    let mut passed = 0usize;
+    let mut warned = 0usize;
+    let mut failed = 0usize;
+    let mut overall = CheckStatus::Pass;
+    for item in &items {
+        match item.report.overall {
+            CheckStatus::Pass => passed += 1,
+            CheckStatus::Warn => {
+                warned += 1;
+                if overall == CheckStatus::Pass {
+                    overall = CheckStatus::Warn;
+                }
+            }
+            CheckStatus::Fail => {
+                failed += 1;
+                overall = CheckStatus::Fail;
+            }
+        }
+    }
+    audio_pack_qc::batch::BatchReport {
+        root: root.to_string(),
+        preset,
+        overall,
+        summary: audio_pack_qc::batch::BatchSummary {
+            total: items.len(),
+            passed,
+            warned,
+            failed,
+        },
+        items,
+    }
+}
+
+fn write_test_wav(path: &std::path::Path, amp: f64) {
+    let samples = sine_stereo(48_000, 48_000, 1000.0, amp, 1.0);
+    let wav = build_wav(1, 48_000, 2, 16, &encode_pcm16(&samples));
+    fs::write(path, wav).unwrap();
+}
+
+#[test]
+fn compare_improved_and_unchanged_tracks() {
+    let before = make_batch_report(
+        "before",
+        Preset::Streaming,
+        vec![
+            make_batch_item("track_a.wav", -23.0, -2.0, Preset::Streaming),
+            make_batch_item("track_b.wav", -14.0, -1.5, Preset::Streaming),
+        ],
+    );
+    let after = make_batch_report(
+        "after",
+        Preset::Streaming,
+        vec![
+            make_batch_item("track_a.wav", -14.0, -1.5, Preset::Streaming),
+            make_batch_item("track_b.wav", -14.0, -1.5, Preset::Streaming),
+        ],
+    );
+    let cmp = audio_pack_qc::compare::compare_batches(&before, &after, Some(0));
+    assert_eq!(cmp.overall, "improved");
+    assert_eq!(cmp.tracks_improved, 1);
+    assert_eq!(cmp.tracks_unchanged, 1);
+    assert_eq!(cmp.tracks_regressed, 0);
+    assert_eq!(cmp.total_new_issues, 0);
+    assert!(cmp.total_resolved_issues >= 1);
+    assert!(!cmp.gate_failed);
+    assert_eq!(cmp.tracks[0].status, "improved");
+    assert!((cmp.tracks[0].lufs_delta_db.unwrap() - 9.0).abs() < 1e-6);
+    assert_eq!(cmp.tracks[1].status, "unchanged");
+}
+
+#[test]
+fn compare_regressed_track_and_added_removed_files() {
+    let before = make_batch_report(
+        "before",
+        Preset::Streaming,
+        vec![
+            make_batch_item("keep.wav", -14.0, -1.5, Preset::Streaming),
+            make_batch_item("old_track.wav", -14.0, -1.5, Preset::Streaming),
+        ],
+    );
+    let after = make_batch_report(
+        "after",
+        Preset::Streaming,
+        vec![
+            make_batch_item("keep.wav", -14.0, 0.2, Preset::Streaming),
+            make_batch_item("new_track.wav", -14.0, -1.5, Preset::Streaming),
+        ],
+    );
+    let cmp = audio_pack_qc::compare::compare_batches(&before, &after, Some(0));
+    assert_eq!(cmp.overall, "regressed");
+    assert_eq!(cmp.tracks_regressed, 1);
+    assert!(cmp.total_new_issues >= 1);
+    assert!(cmp.gate_failed);
+    assert_eq!(cmp.added_files, vec!["new_track.wav".to_string()]);
+    assert_eq!(cmp.removed_files, vec!["old_track.wav".to_string()]);
+    assert_eq!(cmp.tracks[0].status, "regressed");
+}
+
+#[test]
+fn compare_stem_fallback_matching() {
+    let before = make_batch_report(
+        "before",
+        Preset::Streaming,
+        vec![make_batch_item("v1/hero.wav", -23.0, -2.0, Preset::Streaming)],
+    );
+    let after = make_batch_report(
+        "after",
+        Preset::Streaming,
+        vec![make_batch_item("v2/hero.wav", -14.0, -1.5, Preset::Streaming)],
+    );
+    let cmp = audio_pack_qc::compare::compare_batches(&before, &after, None);
+    assert_eq!(cmp.tracks.len(), 1);
+    assert_eq!(cmp.tracks[0].before_id, "v1/hero.wav");
+    assert_eq!(cmp.tracks[0].after_id, "v2/hero.wav");
+    assert_eq!(cmp.tracks[0].status, "improved");
+    assert!(cmp.added_files.is_empty());
+    assert!(cmp.removed_files.is_empty());
+}
+
+#[test]
+fn compare_formats_text_json_markdown_html_github() {
+    let before = make_batch_report(
+        "before",
+        Preset::Streaming,
+        vec![make_batch_item("a.wav", -14.0, -1.5, Preset::Streaming)],
+    );
+    let after = make_batch_report(
+        "after",
+        Preset::Streaming,
+        vec![make_batch_item("a.wav", -14.0, 0.2, Preset::Streaming)],
+    );
+    let cmp = audio_pack_qc::compare::compare_batches(&before, &after, Some(0));
+
+    let text = audio_pack_qc::format_batch_text_with_comparison(&after, false, false, Some(&cmp));
+    assert!(text.contains("comparison: overall=REGRESSED"));
+    assert!(text.contains("gate=FAIL"));
+
+    let json = audio_pack_qc::format_batch_json_with_comparison(&after, false, Some(&cmp));
+    assert!(json.contains("\"comparison\": {"));
+    assert!(json.contains("\"overall\": \"regressed\""));
+    assert!(json.contains("\"gate_failed\": true"));
+    assert!(json.contains("\"lufs_delta_db\":"));
+    assert!(json.contains("\"true_peak_delta_db\":"));
+    assert!(json.contains("\"duration_delta_sec\":"));
+
+    let md = audio_pack_qc::format_batch_markdown_with_comparison(&after, false, false, Some(&cmp));
+    assert!(md.contains("### Pack Comparison"));
+    assert!(md.contains("REGRESSED"));
+    assert!(md.contains("gate: **FAIL**"));
+
+    let html = audio_pack_qc::format_batch_html_with_comparison(&after, false, Some(&cmp));
+    assert!(html.contains("<h2>Pack Comparison</h2>"));
+    assert!(html.contains("Diff Overall"));
+    assert!(html.contains("REGRESSED"));
+    assert!(!html.contains("<script"));
+
+    let gh_fail = audio_pack_qc::format_batch_github_with_comparison(&after, false, Some(&cmp));
+    assert!(gh_fail.contains("::error title=audio-pack-qc:compare::regression gate failed"));
+
+    let cmp_pass = audio_pack_qc::compare::compare_batches(&before, &after, Some(5));
+    let gh_pass = audio_pack_qc::format_batch_github_with_comparison(&after, false, Some(&cmp_pass));
+    assert!(gh_pass.contains("::notice title=audio-pack-qc:compare::"));
+}
+
+#[test]
+fn cli_max_regressions_without_compare_errors() {
+    let dir = temp_path("v060_max_reg_err");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    write_test_wav(&dir.join("track.wav"), 0.28);
+
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let out = Command::new(bin)
+        .args(["--dir", dir.to_str().unwrap(), "--max-regressions", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--max-regressions requires --compare"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_compare_without_dir_errors() {
+    let dir = temp_path("v060_cmp_no_dir");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("track.wav");
+    write_test_wav(&wav, 0.28);
+
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let out = Command::new(bin)
+        .args([
+            "--audio",
+            wav.to_str().unwrap(),
+            "--compare",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--compare requires --dir"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_compare_max_regressions_pass_and_fail() {
+    let base = temp_path("v060_cmp_gate");
+    let _ = fs::remove_dir_all(&base);
+    let before = base.join("before");
+    let after = base.join("after");
+    fs::create_dir_all(&before).unwrap();
+    fs::create_dir_all(&after).unwrap();
+
+    // Clean-ish track in before (-14 LUFS approx) vs clipping track in after.
+    write_test_wav(&before.join("track.wav"), 0.28);
+    write_test_wav(&after.join("track.wav"), 1.0);
+
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let fail_out = Command::new(bin)
+        .args([
+            "--dir",
+            after.to_str().unwrap(),
+            "--compare",
+            before.to_str().unwrap(),
+            "--max-regressions",
+            "0",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(1));
+    let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
+    assert!(fail_stdout.contains("\"gate_failed\": true"));
+
+    let same_out = Command::new(bin)
+        .args([
+            "--dir",
+            before.to_str().unwrap(),
+            "--compare",
+            before.to_str().unwrap(),
+            "--max-regressions",
+            "0",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(same_out.status.code(), Some(0));
+    let same_stdout = String::from_utf8_lossy(&same_out.stdout);
+    assert!(same_stdout.contains("\"overall\": \"unchanged\""));
+    assert!(same_stdout.contains("\"gate_failed\": false"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_batch_json_comparison_null_when_no_compare() {
+    let dir = temp_path("v060_cmp_null");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    write_test_wav(&dir.join("track.wav"), 0.28);
+
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let out = Command::new(bin)
+        .args(["--dir", dir.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"comparison\": null"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_format_sarif_single_and_batch() {
+    let dir = temp_path("v060_sarif");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("clip.wav");
+    write_test_wav(&wav, 1.0); // guaranteed clipping/peak findings
+    let cover = dir.join("cover.png");
+    fs::write(&cover, make_png(200, 100)).unwrap(); // guaranteed cover findings
+
+    let bin = env!("CARGO_BIN_EXE_audio-pack-qc");
+    let single = Command::new(bin)
+        .args([
+            "--audio",
+            wav.to_str().unwrap(),
+            "--cover",
+            cover.to_str().unwrap(),
+            "--preset",
+            "streaming",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .unwrap();
+    let s_out = String::from_utf8_lossy(&single.stdout);
+    assert!(s_out.contains("\"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\""));
+    assert!(s_out.contains("\"version\": \"2.1.0\""));
+    assert!(s_out.contains("\"name\": \"audio-pack-qc\""));
+    assert!(s_out.contains("\"version\": \"0.6.0\""));
+    assert!(s_out.contains("\"informationUri\": \"https://github.com/secwork-hub/audio-pack-qc\""));
+    assert!(s_out.contains("\"rules\": ["));
+    assert!(s_out.contains("\"results\": ["));
+    assert!(s_out.contains("\"ruleId\": \""));
+    assert!(s_out.contains("\"artifactLocation\": {\"uri\": \""));
+
+    let batch = Command::new(bin)
+        .args([
+            "--dir",
+            dir.to_str().unwrap(),
+            "--preset",
+            "streaming",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .unwrap();
+    let b_out = String::from_utf8_lossy(&batch.stdout);
+    assert!(b_out.contains("\"version\": \"2.1.0\""));
+    assert!(b_out.contains("\"uri\": \"clip.wav\""));
+    assert!(b_out.contains("\"uri\": \"cover.png\""));
+
+    let _ = fs::remove_dir_all(&dir);
 }

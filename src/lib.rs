@@ -1,11 +1,14 @@
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 pub mod batch;
+pub mod compare;
 pub mod image;
 pub mod qc;
 pub mod wav;
 
 use batch::BatchReport;
+use compare::ComparisonReport;
 use qc::{CheckStatus, QcReport};
 
 fn json_escape(s: &str) -> String {
@@ -286,7 +289,71 @@ fn json_opt_str(v: &Option<String>) -> String {
     }
 }
 
+fn write_comparison_json(out: &mut String, cmp: &ComparisonReport) {
+    out.push_str("{\n");
+    out.push_str(&format!("    \"before_root\": \"{}\",\n", json_escape(&cmp.before_root)));
+    out.push_str(&format!("    \"after_root\": \"{}\",\n", json_escape(&cmp.after_root)));
+    out.push_str(&format!("    \"overall\": \"{}\",\n", cmp.overall));
+    out.push_str(&format!("    \"total_resolved_issues\": {},\n", cmp.total_resolved_issues));
+    out.push_str(&format!("    \"total_new_issues\": {},\n", cmp.total_new_issues));
+    out.push_str(&format!("    \"tracks_improved\": {},\n", cmp.tracks_improved));
+    out.push_str(&format!("    \"tracks_regressed\": {},\n", cmp.tracks_regressed));
+    out.push_str(&format!("    \"tracks_unchanged\": {},\n", cmp.tracks_unchanged));
+    match cmp.max_regressions {
+        Some(n) => out.push_str(&format!("    \"max_regressions\": {n},\n")),
+        None => out.push_str("    \"max_regressions\": null,\n"),
+    }
+    out.push_str(&format!("    \"gate_failed\": {},\n", cmp.gate_failed));
+
+    out.push_str("    \"added_files\": [");
+    for (i, f) in cmp.added_files.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("\"{}\"", json_escape(f)));
+    }
+    out.push_str("],\n");
+
+    out.push_str("    \"removed_files\": [");
+    for (i, f) in cmp.removed_files.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("\"{}\"", json_escape(f)));
+    }
+    out.push_str("],\n");
+
+    out.push_str("    \"tracks\": [\n");
+    for (i, t) in cmp.tracks.iter().enumerate() {
+        let comma = if i + 1 < cmp.tracks.len() { "," } else { "" };
+        out.push_str(&format!(
+            "      {{\"id\": \"{}\", \"before_id\": \"{}\", \"after_id\": \"{}\", \"lufs_delta_db\": {}, \"true_peak_delta_db\": {}, \"duration_delta_sec\": {}, \"before_issues\": {}, \"after_issues\": {}, \"resolved_issues\": {}, \"new_issues\": {}, \"status\": \"{}\"}}{comma}\n",
+            json_escape(&t.id),
+            json_escape(&t.before_id),
+            json_escape(&t.after_id),
+            fmt_opt_f64(t.lufs_delta_db, 2),
+            fmt_opt_f64(t.true_peak_delta_db, 2),
+            fmt_opt_f64(t.duration_delta_sec, 4),
+            t.before_issues,
+            t.after_issues,
+            t.resolved_issues,
+            t.new_issues,
+            t.status
+        ));
+    }
+    out.push_str("    ]\n");
+    out.push_str("  }");
+}
+
 pub fn format_batch_json(report: &BatchReport, strict: bool) -> String {
+    format_batch_json_with_comparison(report, strict, None)
+}
+
+pub fn format_batch_json_with_comparison(
+    report: &BatchReport,
+    strict: bool,
+    comparison: Option<&ComparisonReport>,
+) -> String {
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str(&format!("  \"root\": \"{}\",\n", json_escape(&report.root)));
@@ -341,7 +408,13 @@ pub fn format_batch_json(report: &BatchReport, strict: bool) -> String {
         out.push('\n');
         out.push_str(&format!("    }}{comma}\n"));
     }
-    out.push_str("  ]\n");
+    out.push_str("  ],\n");
+    out.push_str("  \"comparison\": ");
+    match comparison {
+        Some(cmp) => write_comparison_json(&mut out, cmp),
+        None => out.push_str("null"),
+    }
+    out.push('\n');
     out.push('}');
     out
 }
@@ -789,4 +862,329 @@ pub fn format_batch_html(report: &BatchReport, strict: bool) -> String {
 
     out.push_str("<footer>Generated offline by audio-pack-qc (zero external dependencies, no scripts).</footer></main></body></html>");
     out
+}
+
+fn fmt_signed_opt(v: Option<f64>, decimals: usize, suffix: &str) -> String {
+    match v {
+        Some(x) if x.is_finite() => format!("{x:+.decimals$}{suffix}"),
+        _ => "n/a".to_string(),
+    }
+}
+
+pub fn format_batch_text_with_comparison(
+    report: &BatchReport,
+    strict: bool,
+    summary_only: bool,
+    comparison: Option<&ComparisonReport>,
+) -> String {
+    let mut out = format_batch_text_with_options(report, strict, summary_only);
+    if let Some(cmp) = comparison {
+        let gate_str = match cmp.max_regressions {
+            Some(max) if cmp.gate_failed => format!(" | gate=FAIL (new={} > max={max})", cmp.total_new_issues),
+            Some(max) => format!(" | gate=PASS (new={} <= max={max})", cmp.total_new_issues),
+            None => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "\ncomparison: overall={} | resolved={} | new={} | improved={} | regressed={} | unchanged={}{gate_str}",
+            cmp.overall.to_uppercase(),
+            cmp.total_resolved_issues,
+            cmp.total_new_issues,
+            cmp.tracks_improved,
+            cmp.tracks_regressed,
+            cmp.tracks_unchanged
+        );
+        for t in &cmp.tracks {
+            let _ = writeln!(
+                out,
+                "  [{}] {} | dLUFS={} | dTP={} | dDur={} | issues {}->{} (-{}/+{})",
+                t.status.to_uppercase(),
+                t.id,
+                fmt_signed_opt(t.lufs_delta_db, 2, " dB"),
+                fmt_signed_opt(t.true_peak_delta_db, 2, " dB"),
+                fmt_signed_opt(t.duration_delta_sec, 2, " s"),
+                t.before_issues,
+                t.after_issues,
+                t.resolved_issues,
+                t.new_issues
+            );
+        }
+        if !cmp.added_files.is_empty() {
+            let _ = writeln!(out, "  added: {}", cmp.added_files.join(", "));
+        }
+        if !cmp.removed_files.is_empty() {
+            let _ = writeln!(out, "  removed: {}", cmp.removed_files.join(", "));
+        }
+    }
+    out
+}
+
+pub fn format_batch_markdown_with_comparison(
+    report: &BatchReport,
+    strict: bool,
+    summary_only: bool,
+    comparison: Option<&ComparisonReport>,
+) -> String {
+    let mut out = format_batch_markdown_with_options(report, strict, summary_only);
+    if let Some(cmp) = comparison {
+        let gate_str = match cmp.max_regressions {
+            Some(max) if cmp.gate_failed => format!(" | gate: **FAIL** (`{}` > `{max}`)", cmp.total_new_issues),
+            Some(max) => format!(" | gate: **PASS** (`{}` <= `{max}`)", cmp.total_new_issues),
+            None => String::new(),
+        };
+        let _ = write!(
+            out,
+            "\n### Pack Comparison\n\n**Overall**: `{}` | resolved: `{}` | new: `{}` | improved: `{}` | regressed: `{}`{gate_str}\n\n",
+            cmp.overall.to_uppercase(),
+            cmp.total_resolved_issues,
+            cmp.total_new_issues,
+            cmp.tracks_improved,
+            cmp.tracks_regressed
+        );
+        if !cmp.tracks.is_empty() {
+            out.push_str("| Track | Status | LUFS Δ | True Peak Δ | Duration Δ | Issues (before → after) |\n");
+            out.push_str("| --- | --- | --- | --- | --- | --- |\n");
+            for t in &cmp.tracks {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} | {} | {} | {} | {} → {} (-{}/+{}) |",
+                    md_escape(&t.id),
+                    t.status.to_uppercase(),
+                    fmt_signed_opt(t.lufs_delta_db, 2, " dB"),
+                    fmt_signed_opt(t.true_peak_delta_db, 2, " dB"),
+                    fmt_signed_opt(t.duration_delta_sec, 2, " s"),
+                    t.before_issues,
+                    t.after_issues,
+                    t.resolved_issues,
+                    t.new_issues
+                );
+            }
+        }
+        if !cmp.added_files.is_empty() {
+            let list: Vec<String> = cmp.added_files.iter().map(|f| format!("`{}`", md_escape(f))).collect();
+            let _ = writeln!(out, "\n**Added**: {}", list.join(", "));
+        }
+        if !cmp.removed_files.is_empty() {
+            let list: Vec<String> = cmp.removed_files.iter().map(|f| format!("`{}`", md_escape(f))).collect();
+            let _ = writeln!(out, "\n**Removed**: {}", list.join(", "));
+        }
+    }
+    out
+}
+
+pub fn format_batch_github_with_comparison(
+    report: &BatchReport,
+    strict: bool,
+    comparison: Option<&ComparisonReport>,
+) -> String {
+    let mut out = format_batch_github(report, strict);
+    if let Some(cmp) = comparison {
+        let msg = format!(
+            "overall={} resolved={} new={} improved={} regressed={} added={} removed={}",
+            cmp.overall.to_uppercase(),
+            cmp.total_resolved_issues,
+            cmp.total_new_issues,
+            cmp.tracks_improved,
+            cmp.tracks_regressed,
+            cmp.added_files.len(),
+            cmp.removed_files.len()
+        );
+        if cmp.gate_failed {
+            let max = cmp.max_regressions.unwrap_or(0);
+            let _ = write!(
+                out,
+                "\n::error title=audio-pack-qc:compare::regression gate failed (new={} > max={max}) {msg}",
+                cmp.total_new_issues
+            );
+        } else {
+            let _ = write!(out, "\n::notice title=audio-pack-qc:compare::{msg}");
+        }
+    }
+    out
+}
+
+pub fn format_batch_html_with_comparison(
+    report: &BatchReport,
+    strict: bool,
+    comparison: Option<&ComparisonReport>,
+) -> String {
+    let base = format_batch_html(report, strict);
+    let Some(cmp) = comparison else {
+        return base;
+    };
+    let mut cmp_html = String::new();
+    cmp_html.push_str("<h2>Pack Comparison</h2><div class=\"cards\">");
+    write_html_metric_card(&mut cmp_html, "Diff Overall", &cmp.overall.to_uppercase(), None);
+    write_html_metric_card(&mut cmp_html, "Resolved", &cmp.total_resolved_issues.to_string(), None);
+    write_html_metric_card(&mut cmp_html, "New Issues", &cmp.total_new_issues.to_string(), None);
+    write_html_metric_card(&mut cmp_html, "Improved", &cmp.tracks_improved.to_string(), None);
+    write_html_metric_card(&mut cmp_html, "Regressed", &cmp.tracks_regressed.to_string(), None);
+    if let Some(max) = cmp.max_regressions {
+        let label = if cmp.gate_failed { "FAIL" } else { "PASS" };
+        write_html_metric_card(&mut cmp_html, "Gate", label, Some(&format!("max {max}")));
+    }
+    cmp_html.push_str("</div>");
+    if !cmp.tracks.is_empty() {
+        cmp_html.push_str("<table><thead><tr><th>Track</th><th>Status</th><th>LUFS Δ</th><th>True Peak Δ</th><th>Duration Δ</th><th>Issues</th></tr></thead><tbody>");
+        for t in &cmp.tracks {
+            let pill = match t.status {
+                "improved" => "pill-pass",
+                "regressed" => "pill-fail",
+                _ => "pill-warn",
+            };
+            let _ = write!(
+                cmp_html,
+                "<tr><td><code>{}</code></td><td><span class=\"pill {pill}\">{}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{} &rarr; {} (-{}/+{})</td></tr>",
+                html_escape(&t.id),
+                t.status.to_uppercase(),
+                html_escape(&fmt_signed_opt(t.lufs_delta_db, 2, " dB")),
+                html_escape(&fmt_signed_opt(t.true_peak_delta_db, 2, " dB")),
+                html_escape(&fmt_signed_opt(t.duration_delta_sec, 2, " s")),
+                t.before_issues,
+                t.after_issues,
+                t.resolved_issues,
+                t.new_issues
+            );
+        }
+        cmp_html.push_str("</tbody></table>");
+    }
+    if !cmp.added_files.is_empty() {
+        let _ = write!(
+            cmp_html,
+            "<p class=\"meta\"><strong>Added:</strong> {}</p>",
+            html_escape(&cmp.added_files.join(", "))
+        );
+    }
+    if !cmp.removed_files.is_empty() {
+        let _ = write!(
+            cmp_html,
+            "<p class=\"meta\"><strong>Removed:</strong> {}</p>",
+            html_escape(&cmp.removed_files.join(", "))
+        );
+    }
+    let marker = "<footer>Generated offline";
+    if let Some(pos) = base.find(marker) {
+        let mut out = String::with_capacity(base.len() + cmp_html.len());
+        out.push_str(&base[..pos]);
+        out.push_str(&cmp_html);
+        out.push_str(&base[pos..]);
+        out
+    } else {
+        let mut out = base;
+        out.push_str(&cmp_html);
+        out
+    }
+}
+
+struct SarifFinding {
+    rule_id: String,
+    level: &'static str,
+    message: String,
+    uri: String,
+}
+
+fn render_sarif(findings: &[SarifFinding]) -> String {
+    let mut rules: BTreeMap<&str, (&'static str, &str)> = BTreeMap::new();
+    for f in findings {
+        rules.entry(f.rule_id.as_str()).or_insert((f.level, f.message.as_str()));
+    }
+
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str("  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n");
+    out.push_str("  \"version\": \"2.1.0\",\n");
+    out.push_str("  \"runs\": [\n");
+    out.push_str("    {\n");
+    out.push_str("      \"tool\": {\n");
+    out.push_str("        \"driver\": {\n");
+    out.push_str("          \"name\": \"audio-pack-qc\",\n");
+    out.push_str(&format!("          \"version\": \"{}\",\n", env!("CARGO_PKG_VERSION")));
+    out.push_str("          \"informationUri\": \"https://github.com/secwork-hub/audio-pack-qc\",\n");
+    out.push_str("          \"rules\": [");
+    if !rules.is_empty() {
+        out.push('\n');
+        let total = rules.len();
+        for (i, (rule_id, (level, desc))) in rules.into_iter().enumerate() {
+            let comma = if i + 1 < total { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "            {{\"id\": \"{}\", \"shortDescription\": {{\"text\": \"{}\"}}, \"defaultConfiguration\": {{\"level\": \"{level}\"}}}}{comma}",
+                json_escape(rule_id),
+                json_escape(desc)
+            );
+        }
+        out.push_str("          ");
+    }
+    out.push_str("]\n");
+    out.push_str("        }\n");
+    out.push_str("      },\n");
+    out.push_str("      \"results\": [");
+    if !findings.is_empty() {
+        out.push('\n');
+        let total = findings.len();
+        for (i, f) in findings.iter().enumerate() {
+            let comma = if i + 1 < total { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "        {{\"ruleId\": \"{}\", \"level\": \"{}\", \"message\": {{\"text\": \"{}\"}}, \"locations\": [{{\"physicalLocation\": {{\"artifactLocation\": {{\"uri\": \"{}\"}}}}}}]}}{comma}",
+                json_escape(&f.rule_id),
+                f.level,
+                json_escape(&f.message),
+                json_escape(&f.uri)
+            );
+        }
+        out.push_str("      ");
+    }
+    out.push_str("]\n");
+    out.push_str("    }\n");
+    out.push_str("  ]\n");
+    out.push('}');
+    out
+}
+
+fn sarif_level(status: CheckStatus, strict: bool) -> Option<&'static str> {
+    match status {
+        CheckStatus::Pass => None,
+        CheckStatus::Warn if strict => Some("error"),
+        CheckStatus::Warn => Some("warning"),
+        CheckStatus::Fail => Some("error"),
+    }
+}
+
+pub fn format_sarif(report: &QcReport, strict: bool, file_hint: Option<&str>) -> String {
+    let uri = file_hint.unwrap_or("pack").replace('\\', "/");
+    let mut findings = Vec::new();
+    for c in &report.checks {
+        if let Some(level) = sarif_level(c.status, strict) {
+            findings.push(SarifFinding {
+                rule_id: format!("{}.{}", c.area, c.id),
+                level,
+                message: c.reason.clone(),
+                uri: uri.clone(),
+            });
+        }
+    }
+    render_sarif(&findings)
+}
+
+pub fn format_batch_sarif(report: &BatchReport, strict: bool) -> String {
+    let mut findings = Vec::new();
+    for item in &report.items {
+        for c in &item.report.checks {
+            if let Some(level) = sarif_level(c.status, strict) {
+                let uri = match c.area {
+                    "audio" => item.audio.as_deref().unwrap_or(item.id.as_str()),
+                    "cover" => item.cover.as_deref().unwrap_or(item.id.as_str()),
+                    _ => item.id.as_str(),
+                };
+                findings.push(SarifFinding {
+                    rule_id: format!("{}.{}", c.area, c.id),
+                    level,
+                    message: c.reason.clone(),
+                    uri: uri.replace('\\', "/"),
+                });
+            }
+        }
+    }
+    render_sarif(&findings)
 }

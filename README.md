@@ -16,12 +16,12 @@ Zero-dependency Rust CLI and library for offline quality-control checks on audio
 - **Cover Header Parser (`src/image.rs`)**: JPEG (`SOF0`/`SOF1`/`SOF2`) and PNG (`IHDR`) dimension, aspect ratio, file size, and corruption/truncation detection.
 - **Batch Directory Mode (`src/batch.rs`)**: deterministic directory traversal (`--dir <path>`, default depth 1, `--recursive` for full tree) with automatic `.wav` + cover pairing inside each folder.
 - **QC Presets (`src/qc.rs`)**: `streaming`, `promo-reel`, `telegram`, `podcast`, and `youtube` with structured `pass` / `warn` / `fail` checks and concrete reasons.
-- **Output Formats (`src/lib.rs`)**: `text`, `json`, GitHub-Flavored `markdown`, GitHub Actions workflow annotations (`github`), and self-contained dark-mode HTML5 (`html`) for both single-pack and batch runs.
+- **Output Formats (`src/lib.rs`)**: `text`, `json`, GitHub-Flavored `markdown`, GitHub Actions workflow annotations (`github`), self-contained dark-mode HTML5 (`html`), and SARIF 2.1.0 (`sarif`) for both single-pack and batch runs.
 
 ## Usage
 
 ```bash
-audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only]] [--preset streaming|promo-reel|telegram|podcast|youtube] [--config <json>] [--init-config <path|->] [--format json|text|markdown|github|html] [--strict] [--version]
+audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only] [--compare <before-dir> [--max-regressions <n>]]] [--preset streaming|promo-reel|telegram|podcast|youtube] [--config <json>] [--init-config <path|->] [--format json|text|markdown|github|html|sarif] [--strict] [--version]
 ```
 
 ### Examples
@@ -54,6 +54,16 @@ audio-pack-qc --dir ./release-packs --preset streaming --format github
 Standalone dark-mode HTML5 QC report (zero external assets or scripts):
 ```bash
 audio-pack-qc --audio master.wav --cover cover.jpg --preset streaming --format html > report.html
+```
+
+Pack-to-pack mastering diff with regression CI gate:
+```bash
+audio-pack-qc --dir ./after-packs --compare ./before-packs --max-regressions 0 --preset streaming --format markdown
+```
+
+SARIF 2.1.0 output for GitHub Code Scanning / static analysis tooling:
+```bash
+audio-pack-qc --dir ./release-packs --preset streaming --format sarif > results.sarif
 ```
 
 ### Asset Pairing Rules (`--dir`)
@@ -94,12 +104,12 @@ audio-pack-qc --preset podcast --init-config -
 audio-pack-qc --preset youtube --init-config ./qc-youtube.json
 ```
 
-## GitHub Action (`v0.5.0`)
+## GitHub Action (`v0.6.0`)
 
 Use the composite action to verify release packs in CI and post Markdown results to the job summary:
 
 ```yaml
-- uses: secwork-hub/audio-pack-qc@v0.5.0
+- uses: secwork-hub/audio-pack-qc@v0.6.0
   with:
     dir: ./release-packs
     recursive: "true"
