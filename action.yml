@@ -7,9 +7,9 @@ branding:
 
 inputs:
   version:
-    description: "Release tag of audio-pack-qc to download (for example v0.5.0)."
+    description: "Release tag of audio-pack-qc to download (for example v0.6.0)."
     required: false
-    default: "v0.5.0"
+    default: "v0.6.0"
   audio:
     description: "Path to a WAV file for single-pack QC."
     required: false
@@ -31,11 +31,19 @@ inputs:
     required: false
     default: "streaming"
   format:
-    description: "Output format: markdown, text, json, github, or html."
+    description: "Output format: markdown, text, json, github, html, or sarif."
     required: false
     default: "markdown"
   config:
     description: "Optional path to a JSON file with threshold overrides."
+    required: false
+    default: ""
+  compare:
+    description: "Optional baseline directory to compare against (--compare)."
+    required: false
+    default: ""
+  max-regressions:
+    description: "Optional max allowed new issues in --compare mode (--max-regressions)."
     required: false
     default: ""
   strict:
@@ -86,6 +94,8 @@ runs:
         INPUT_PRESET: ${{ inputs.preset }}
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_COMPARE: ${{ inputs.compare }}
+        INPUT_MAX_REGRESSIONS: ${{ inputs.max-regressions }}
         INPUT_STRICT: ${{ inputs.strict }}
         WRITE_SUMMARY: ${{ inputs.write-summary }}
       run: |
@@ -106,6 +116,12 @@ runs:
         fi
         if [[ -n "${INPUT_CONFIG}" ]]; then
           ARGS+=(--config "${INPUT_CONFIG}")
+        fi
+        if [[ -n "${INPUT_COMPARE}" ]]; then
+          ARGS+=(--compare "${INPUT_COMPARE}")
+        fi
+        if [[ -n "${INPUT_MAX_REGRESSIONS}" ]]; then
+          ARGS+=(--max-regressions "${INPUT_MAX_REGRESSIONS}")
         fi
         if [[ "${INPUT_STRICT}" == "true" ]]; then
           ARGS+=(--strict)

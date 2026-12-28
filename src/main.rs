@@ -4,15 +4,17 @@ use std::path::PathBuf;
 use std::process;
 
 use audio_pack_qc::batch::analyze_directory_with_overrides;
+use audio_pack_qc::compare::compare_batches;
 use audio_pack_qc::image::analyze_image_file;
 use audio_pack_qc::qc::{
     default_config_json, evaluate_qc_with_overrides, parse_overrides_json, Preset, QcOverrides,
 };
 use audio_pack_qc::wav::analyze_wav_file;
 use audio_pack_qc::{
-    format_batch_github, format_batch_html, format_batch_json, format_batch_markdown_with_options,
-    format_batch_text_with_options, format_github, format_html, format_json, format_markdown,
-    format_text,
+    format_batch_github_with_comparison, format_batch_html_with_comparison,
+    format_batch_json_with_comparison, format_batch_markdown_with_comparison, format_batch_sarif,
+    format_batch_text_with_comparison, format_github, format_html, format_json, format_markdown,
+    format_sarif, format_text,
 };
 
 #[derive(Debug)]
@@ -20,6 +22,8 @@ struct CliArgs {
     audio: Option<PathBuf>,
     cover: Option<PathBuf>,
     dir: Option<PathBuf>,
+    compare: Option<PathBuf>,
+    max_regressions: Option<usize>,
     recursive: bool,
     preset: Preset,
     format: String,
@@ -31,7 +35,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage: audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only]] [--preset streaming|promo-reel|telegram|podcast|youtube] [--config <json>] [--init-config <path|->] [--format json|text|markdown|github|html] [--strict] [--version]"
+        "Usage: audio-pack-qc [--audio <wav>] [--cover <jpg|png>] [--dir <path> [--recursive] [--summary-only] [--compare <before-dir> [--max-regressions <n>]]] [--preset streaming|promo-reel|telegram|podcast|youtube] [--config <json>] [--init-config <path|->] [--format json|text|markdown|github|html|sarif] [--strict] [--version]"
     );
 }
 
@@ -39,6 +43,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut audio: Option<PathBuf> = None;
     let mut cover: Option<PathBuf> = None;
     let mut dir: Option<PathBuf> = None;
+    let mut compare: Option<PathBuf> = None;
+    let mut max_regressions: Option<usize> = None;
     let mut recursive = false;
     let mut preset = Preset::Streaming;
     let mut format = "text".to_string();
@@ -62,6 +68,21 @@ fn parse_args() -> Result<CliArgs, String> {
                 let val = it.next().ok_or_else(|| "Missing value for --dir".to_string())?;
                 dir = Some(PathBuf::from(val));
             }
+            "--compare" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "Missing value for --compare".to_string())?;
+                compare = Some(PathBuf::from(val));
+            }
+            "--max-regressions" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "Missing value for --max-regressions".to_string())?;
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    format!("Invalid value '{val}' for --max-regressions; expected non-negative integer")
+                })?;
+                max_regressions = Some(parsed);
+            }
             "--recursive" => recursive = true,
             "--preset" => {
                 let val = it.next().ok_or_else(|| "Missing value for --preset".to_string())?;
@@ -80,9 +101,12 @@ fn parse_args() -> Result<CliArgs, String> {
             "--summary-only" => summary_only = true,
             "--format" => {
                 let val = it.next().ok_or_else(|| "Missing value for --format".to_string())?;
-                if !matches!(val.as_str(), "json" | "text" | "markdown" | "github" | "html") {
+                if !matches!(
+                    val.as_str(),
+                    "json" | "text" | "markdown" | "github" | "html" | "sarif"
+                ) {
                     return Err(format!(
-                        "Unknown format '{val}'; expected 'json', 'text', 'markdown', 'github', or 'html'"
+                        "Unknown format '{val}'; expected 'json', 'text', 'markdown', 'github', 'html', or 'sarif'"
                     ));
                 }
                 format = val;
@@ -105,6 +129,8 @@ fn parse_args() -> Result<CliArgs, String> {
             audio,
             cover,
             dir,
+            compare,
+            max_regressions,
             recursive,
             preset,
             format,
@@ -115,10 +141,16 @@ fn parse_args() -> Result<CliArgs, String> {
         });
     }
 
+    if max_regressions.is_some() && compare.is_none() {
+        return Err("--max-regressions requires --compare <before-dir>".to_string());
+    }
+
     if dir.is_some() {
         if audio.is_some() || cover.is_some() {
             return Err("--dir cannot be combined with --audio or --cover".to_string());
         }
+    } else if compare.is_some() {
+        return Err("--compare requires --dir".to_string());
     } else if recursive {
         return Err("--recursive requires --dir".to_string());
     } else if audio.is_none() && cover.is_none() {
@@ -129,6 +161,8 @@ fn parse_args() -> Result<CliArgs, String> {
         audio,
         cover,
         dir,
+        compare,
+        max_regressions,
         recursive,
         preset,
         format,
@@ -145,8 +179,7 @@ fn load_overrides(path: &Option<PathBuf>) -> Result<QcOverrides, String> {
     };
     let raw = fs::read_to_string(p)
         .map_err(|e| format!("Failed to read config '{}': {e}", p.display()))?;
-    parse_overrides_json(&raw)
-        .map_err(|e| format!("Invalid config '{}': {e}", p.display()))
+    parse_overrides_json(&raw).map_err(|e| format!("Invalid config '{}': {e}", p.display()))
 }
 
 fn run() -> Result<i32, String> {
@@ -168,16 +201,50 @@ fn run() -> Result<i32, String> {
     if let Some(ref dir) = args.dir {
         let batch_report =
             analyze_directory_with_overrides(dir, args.preset, args.recursive, &overrides)?;
-        let output = match args.format.as_str() {
-            "json" => format_batch_json(&batch_report, args.strict),
-            "markdown" => {
-                format_batch_markdown_with_options(&batch_report, args.strict, args.summary_only)
+        let comparison = match args.compare {
+            Some(ref before_dir) => {
+                let before_report = analyze_directory_with_overrides(
+                    before_dir,
+                    args.preset,
+                    args.recursive,
+                    &overrides,
+                )?;
+                Some(compare_batches(
+                    &before_report,
+                    &batch_report,
+                    args.max_regressions,
+                ))
             }
-            "github" => format_batch_github(&batch_report, args.strict),
-            "html" => format_batch_html(&batch_report, args.strict),
-            _ => format_batch_text_with_options(&batch_report, args.strict, args.summary_only),
+            None => None,
+        };
+        let output = match args.format.as_str() {
+            "json" => {
+                format_batch_json_with_comparison(&batch_report, args.strict, comparison.as_ref())
+            }
+            "markdown" => format_batch_markdown_with_comparison(
+                &batch_report,
+                args.strict,
+                args.summary_only,
+                comparison.as_ref(),
+            ),
+            "github" => {
+                format_batch_github_with_comparison(&batch_report, args.strict, comparison.as_ref())
+            }
+            "html" => {
+                format_batch_html_with_comparison(&batch_report, args.strict, comparison.as_ref())
+            }
+            "sarif" => format_batch_sarif(&batch_report, args.strict),
+            _ => format_batch_text_with_comparison(
+                &batch_report,
+                args.strict,
+                args.summary_only,
+                comparison.as_ref(),
+            ),
         };
         println!("{output}");
+        if comparison.as_ref().is_some_and(|c| c.gate_failed) {
+            return Ok(1);
+        }
         return Ok(batch_report.exit_code(args.strict));
     }
 
@@ -201,6 +268,7 @@ fn run() -> Result<i32, String> {
         "markdown" => format_markdown(&qc_report, args.strict),
         "github" => format_github(&qc_report, args.strict, file_hint.as_deref()),
         "html" => format_html(&qc_report, args.strict),
+        "sarif" => format_sarif(&qc_report, args.strict, file_hint.as_deref()),
         _ => format_text(&qc_report, args.strict),
     };
     println!("{output}");
